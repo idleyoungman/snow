@@ -612,7 +612,8 @@ pub fn check_not_base(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use snow_core::util::mac::{
-        Control, ControlHilite, Dialog, DialogItem, DialogItemKind, MenuItem, WindowKind,
+        Control, ControlHilite, ControlKind, Dialog, DialogItem, DialogItemKind, MenuItem,
+        WindowKind,
     };
 
     const fn rect(left: i16, top: i16, right: i16, bottom: i16) -> Rect {
@@ -627,6 +628,7 @@ mod tests {
     fn control(title: &str, bounds: Rect) -> Control {
         Control {
             handle: 0,
+            kind: ControlKind::PushButton,
             title: title.to_string(),
             bounds,
             visible: true,

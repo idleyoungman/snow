@@ -6,8 +6,8 @@
 
 use serde_json::{Map, Value, json};
 use snow_core::util::mac::{
-    Control, ControlHilite, DialogItem, DialogItemKind, Menu, MenuBar, MenuItem, Rect, SystemMenu,
-    Window, WindowKind, WindowList,
+    Control, ControlHilite, ControlKind, DialogItem, DialogItemKind, Menu, MenuBar, MenuItem, Rect,
+    SystemMenu, Window, WindowKind, WindowList,
 };
 
 fn rect(r: Rect) -> Value {
@@ -80,8 +80,24 @@ fn window(w: &Window, front: bool) -> Value {
     Value::Object(o)
 }
 
+/// What a control is, in the words dialog items use
+fn control_kind(kind: ControlKind) -> &'static str {
+    match kind {
+        ControlKind::PushButton => "button",
+        ControlKind::CheckBox => "checkbox",
+        ControlKind::RadioButton => "radio",
+        ControlKind::ScrollBar => "scrollbar",
+        ControlKind::PopupMenu => "popup",
+        ControlKind::Custom { .. } => "custom",
+    }
+}
+
 fn control(c: &Control) -> Value {
     let mut o = Map::new();
+    o.insert("kind".into(), json!(control_kind(c.kind)));
+    if let ControlKind::Custom { cdef: Some(cdef) } = c.kind {
+        o.insert("cdef".into(), json!(cdef));
+    }
     o.insert("title".into(), json!(text(&c.title)));
     o.insert("bounds".into(), rect(c.bounds));
     match c.hilite {
@@ -275,6 +291,7 @@ mod tests {
     fn a_control_says_what_differs_from_the_usual() {
         let c = Control {
             handle: 1,
+            kind: ControlKind::PushButton,
             title: "OK".into(),
             bounds: rc(1, 2, 3, 4),
             visible: true,
@@ -286,8 +303,34 @@ mod tests {
         };
         assert_eq!(
             control(&c),
-            json!({"title": "OK", "bounds": [1, 2, 3, 4], "disabled": true})
+            json!({"kind": "button", "title": "OK", "bounds": [1, 2, 3, 4], "disabled": true})
         );
+    }
+
+    #[test]
+    fn a_control_says_its_kind() {
+        let mut c = Control {
+            handle: 1,
+            kind: ControlKind::CheckBox,
+            title: "Sound".into(),
+            bounds: rc(0, 0, 1, 1),
+            visible: true,
+            hilite: ControlHilite::Active,
+            value: 1,
+            min: 0,
+            max: 1,
+            ref_con: 0,
+        };
+        assert_eq!(control(&c)["kind"], "checkbox");
+        c.kind = ControlKind::ScrollBar;
+        assert_eq!(control(&c)["kind"], "scrollbar");
+        c.kind = ControlKind::Custom { cdef: Some(128) };
+        assert_eq!(
+            (control(&c)["kind"].clone(), control(&c)["cdef"].clone()),
+            (json!("custom"), json!(128))
+        );
+        c.kind = ControlKind::Custom { cdef: None };
+        assert_eq!(control(&c).get("cdef"), None);
     }
 
     #[test]

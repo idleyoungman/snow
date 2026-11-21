@@ -101,7 +101,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 |---|---|
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). A program that runs but never waits for input is a result (`idle: false`, why, the windows), not an error. |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
-| `state` | Windows (title, bounds, controls, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
+| `state` | Windows (title, bounds, controls with their `kind`, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
 | `choose_menu` | A menu item by name, `apple` for the Apple menu. |
@@ -372,8 +372,9 @@ Checked live, driving it with the MCP tools only:
 - Cmd-Q with `key` ended it: `wait_idle` then named the Finder.
 
 What it showed about the loop:
-- A control in an ordinary window has no kind: `state` says "Increment" and "Double step" but not
-  that one is a push button and the other a check box. Dialog items do have a `kind`.
+- A control in an ordinary window had no kind: `state` said "Increment" and "Double step" but not
+  that one is a push button and the other a check box. It now does: see "A control's type is not
+  in its record" under "What we've learned". LoopTest reads `button` and `checkbox`.
 - A `value` of 0 is left out, so a missing `value` means 0.
 - What the program draws, here the large count, is only in a `screenshot`. LoopTest keeps its
   state in the title for that reason.
@@ -470,6 +471,20 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
 
 ## What we've learned
 
+- **A control's type is not in its record.** A `ControlRecord` has a handle to its definition
+  function (`contrlDefProc`, at offset `$18`) and nothing like a `procID`. Its top byte holds the
+  variation code, and the rest is the handle of the 'CDEF' resource that was loaded: `$00018C40`
+  for the push button "Increment" and `$01018C40` for the check box "Double step" in LoopTest, so
+  the variation is 0 and 1 and the definition function is shared. The variation alone doesn't say
+  what it is, as a scroll bar (CDEF 1) and a push button (CDEF 0) both have variation 0. The
+  resource ID comes from the Resource Manager's maps: `TopMapHndl` (`$A50`) is the map of the most
+  recently opened file, each map links to the next, and a type list's reference entries have the
+  handle of the resource if it is loaded (`core/src/util/mac/resource.rs`). CDEF 0 with variation
+  0, 1 and 2 is a push button, check box and radio button (bit 3, `useWFont`, is ignored), CDEF 1
+  a scroll bar and CDEF 63 a pop-up menu; any other is `custom`, with its `cdef` if known. If the
+  maps can't be read the control is `custom` and is still read. Checked live: LoopTest's `button`
+  and `checkbox`; the `Dialog` sample's `radio`, `checkbox` and `button`; the Finder's windows'
+  `scrollbar`s. Not checked: a pop-up menu or a custom control on a real program.
 - **The low-memory globals belong to one process at a time.** Under System 7 they hold whichever
   process is running when they're read. During boot, `CurApName` holds garbage until the first
   application sets it, so the readers report no application until then.
@@ -534,8 +549,8 @@ rest is coverage that can grow as programs need it.
   `SystemExtension` booted, and whether it ran couldn't be told.
 
 **Reading the UI**
-- Not read yet: TextEdit fields outside dialogs, List Manager lists, hierarchical and pop-up
-  menus, and the type of a control in an ordinary window.
+- Not read yet: TextEdit fields outside dialogs, List Manager lists, and hierarchical and pop-up
+  menus.
 - No capture of QuickDraw text or graphics. The Retro68 console's text, `Raytracer`'s "pps" box
   and the shapes in `WDEFShell`'s window show only in a `screenshot`. It matters for programs we
   don't control; one of our own can keep its status in a dialog item or a file.
@@ -573,6 +588,5 @@ In rough order:
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): output and exit status, no reboot.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
-   dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
-   window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
+   dialog's file list, and TextEdit fields outside dialogs. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
    content no Toolbox structure describes.

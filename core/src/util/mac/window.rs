@@ -1,6 +1,7 @@
 //! The Window Manager's window list, with the controls of each window and the
 //! items of each dialog, read from guest memory.
 
+use super::resource::resource_id;
 use super::{Guest, Rect, lowmem};
 use crate::bus::Address;
 
@@ -24,6 +25,39 @@ impl From<i16> for WindowKind {
             2 => Self::Dialog,
             8 => Self::Application,
             _ => Self::Other(kind),
+        }
+    }
+}
+
+/// What a control is, from its definition function: the 'CDEF' resource it
+/// uses, and the variation code that picks among a CDEF's kinds
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+    PushButton,
+    CheckBox,
+    RadioButton,
+    ScrollBar,
+    PopupMenu,
+    /// Any other, or one whose definition function isn't a loaded resource
+    /// that can be found: its 'CDEF' ID if known
+    Custom {
+        cdef: Option<i16>,
+    },
+}
+
+impl ControlKind {
+    /// The kind of the control whose definition function is the 'CDEF'
+    /// `cdef` (the standard ones are 0 for buttons, 1 for scroll bars and 63
+    /// for pop-up menus), with `variation`. Bit 3 of a variation is
+    /// `useWFont`, which doesn't change the kind.
+    pub const fn from_definition(cdef: Option<i16>, variation: u8) -> Self {
+        match (cdef, variation & 7) {
+            (Some(0), 0) => Self::PushButton,
+            (Some(0), 1) => Self::CheckBox,
+            (Some(0), 2) => Self::RadioButton,
+            (Some(1), _) => Self::ScrollBar,
+            (Some(63), _) => Self::PopupMenu,
+            _ => Self::Custom { cdef },
         }
     }
 }
@@ -55,6 +89,7 @@ impl From<u8> for ControlHilite {
 pub struct Control {
     /// The ControlHandle
     pub handle: Address,
+    pub kind: ControlKind,
     pub title: String,
     /// In global coordinates
     pub bounds: Rect,
@@ -234,6 +269,9 @@ mod control_record {
     pub const CONTRL_VALUE: Address = 0x12;
     pub const CONTRL_MIN: Address = 0x14;
     pub const CONTRL_MAX: Address = 0x16;
+    /// A handle to the definition function, with the variation code in its
+    /// top byte
+    pub const CONTRL_DEF_PROC: Address = 0x18;
     pub const CONTRL_RF_CON: Address = 0x24;
     pub const CONTRL_TITLE: Address = 0x28;
 }
@@ -368,8 +406,13 @@ fn read_controls<F: FnMut(Address) -> Option<u8>>(
         }
         let record = guest.deref(handle)?;
         let field = move |offset| record.wrapping_add(offset);
+        // The kind is more than the window needs: if the resource maps can't
+        // be read it is an unknown one, and the control is still read
+        let def_proc = guest.u32(field(CONTRL_DEF_PROC))?;
+        let cdef = resource_id(guest, b"CDEF", def_proc).flatten();
         controls.push(Control {
             handle,
+            kind: ControlKind::from_definition(cdef, (def_proc >> 24) as u8),
             title: guest.pstring(field(CONTRL_TITLE))?,
             bounds: to_global(guest.rect(field(CONTRL_RECT))?, origin),
             visible: guest.u8(field(CONTRL_VIS))? != 0,
@@ -638,6 +681,7 @@ mod tests {
                     ref_con: 0x1234_5678,
                     controls: vec![Control {
                         handle: 0x110C,
+                        kind: ControlKind::Custom { cdef: None },
                         title: String::new(),
                         bounds: rect(59, 228, 184, 244),
                         visible: true,
@@ -665,6 +709,77 @@ mod tests {
             ],
         };
         assert_eq!(windows(&memory()), Some(expected));
+    }
+
+    /// A control record at `record`, as `put_control` makes it, whose
+    /// definition function is `def_proc`: a handle, and the variation code in
+    /// its top byte
+    fn put_kinded_control(mem: &mut Memory, handle: u32, record: u32, next: u32, def_proc: u32) {
+        put_control(mem, handle, record, next, b"");
+        put_long(mem, record + 0x18, def_proc);
+    }
+
+    #[test]
+    fn control_kinds_from_the_resource_maps() {
+        use super::super::resource::fixtures::put_map;
+        let mut mem = memory();
+        // The window's scroll bar (CDEF 1), then a button, a check box, a radio
+        // button (all CDEF 0 with a variation), a control whose definition
+        // function isn't a resource we know, and a pop-up menu (CDEF 63)
+        put_long(&mut mem, 0x0A50, 0x1F00);
+        put_map(
+            &mut mem,
+            0x1F00,
+            0x7000,
+            0,
+            &[(b"CDEF", &[(0, 0x6000), (1, 0x6100), (63, 0x6200)])],
+        );
+        put_long(&mut mem, 0x4300, 0x1110);
+        put_long(&mut mem, 0x4318, 0x0000_6100);
+        put_kinded_control(&mut mem, 0x1110, 0x4400, 0x1114, 0x0000_6000);
+        // useWFont (8) doesn't change a check box
+        put_kinded_control(&mut mem, 0x1114, 0x4500, 0x1118, 0x0900_6000);
+        put_kinded_control(&mut mem, 0x1118, 0x4600, 0x111C, 0x0200_6000);
+        put_kinded_control(&mut mem, 0x111C, 0x4700, 0x1120, 0x0000_6300);
+        put_kinded_control(&mut mem, 0x1120, 0x4800, 0, 0x0000_6200);
+
+        let kinds: Vec<ControlKind> = front(&mem)
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| c.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ControlKind::ScrollBar,
+                ControlKind::PushButton,
+                ControlKind::CheckBox,
+                ControlKind::RadioButton,
+                ControlKind::Custom { cdef: None },
+                ControlKind::PopupMenu,
+            ]
+        );
+    }
+
+    #[test]
+    fn control_kind_from_cdef_and_variation() {
+        use ControlKind::*;
+        assert_eq!(ControlKind::from_definition(Some(0), 0), PushButton);
+        assert_eq!(ControlKind::from_definition(Some(0), 1), CheckBox);
+        assert_eq!(ControlKind::from_definition(Some(0), 2), RadioButton);
+        assert_eq!(ControlKind::from_definition(Some(0), 8), PushButton);
+        assert_eq!(
+            ControlKind::from_definition(Some(0), 4),
+            Custom { cdef: Some(0) }
+        );
+        assert_eq!(ControlKind::from_definition(Some(1), 0), ScrollBar);
+        assert_eq!(ControlKind::from_definition(Some(63), 0), PopupMenu);
+        assert_eq!(
+            ControlKind::from_definition(Some(128), 0),
+            Custom { cdef: Some(128) }
+        );
+        assert_eq!(ControlKind::from_definition(None, 0), Custom { cdef: None });
     }
 
     #[test]

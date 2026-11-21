@@ -21,13 +21,14 @@ pub fn macroman_to_utf8(bytes: &[u8]) -> String {
 
 mod events;
 mod menu;
+mod resource;
 mod window;
 
 pub use events::{EventState, read_application, read_event_state};
 pub use menu::{Menu, MenuBar, MenuItem, SystemMenu, read_menu_bar};
 pub use window::{
-    Control, ControlHilite, Dialog, DialogItem, DialogItemKind, Window, WindowKind, WindowList,
-    read_window_list,
+    Control, ControlHilite, ControlKind, Dialog, DialogItem, DialogItemKind, Window, WindowKind,
+    WindowList, read_window_list,
 };
 
 /// Low-memory globals of the Classic Mac OS
@@ -46,6 +47,9 @@ mod lowmem {
     pub const SCRAP_STATE: Address = 0x096A;
     /// Pointer to the frontmost window
     pub const WINDOW_LIST: Address = 0x09D6;
+    /// Handle to the resource map of the most recently opened resource file;
+    /// each map links to the next
+    pub const TOP_MAP_HNDL: Address = 0x0A50;
     /// Handle to the desktop region: all screens, less the menu bar
     pub const GRAY_RGN: Address = 0x09EE;
     /// Handle to the menu list
