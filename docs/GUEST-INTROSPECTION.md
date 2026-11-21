@@ -223,7 +223,14 @@ Checked live:
   followed by `wait_idle` (1966 requests in all), and `state` then read one window, "Custom Window
   (code resource)" at `[20,60,400,260]`, in front. That window is drawn by the sample's own
   window definition; the `screenshot` shows its custom frame and title bar and the shapes drawn
-  inside, and only pixels say whether the drawing is right. The other File items were not tried.
+  inside, and only pixels say whether the drawing is right. The other File items were not tried;
+- `SystemExtension.bin` (an INIT) deployed with `folder` set to `:System Folder:Extensions`.
+  `hls` on the run's disk showed it there, type `INIT`/`RSED`, 53395 bytes, and the Mac booted to
+  the Finder with no crash or alert. `deploy` reported "not idle after 1500000000 cycles", as an
+  INIT never asks for events; the error carried the Finder's windows. Whether the INIT ran could
+  not be told: it draws an icon at startup (`ShowInitIcon`), which is gone by the time `deploy`
+  returns, is not a window, and leaves no process for `state` or `wait_idle` to name. Not tried:
+  `boot` of the run's disk and `screenshot`s in short `run` steps to catch the icon.
 
 **Not checked:** an application built from our own source, as only Retro68's samples have been
 deployed; "Quit" in the sample; and the Startup Items launch of an application that wants a
