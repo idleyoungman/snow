@@ -1256,17 +1256,15 @@ impl Emulator {
             return;
         };
         let config = &mut self.config;
+        let application =
+            crate::util::mac::read_application(|addr| config.cpu_inspect_read(addr, false))
+                .flatten();
         let state = crate::util::mac::read_event_state(|addr| config.cpu_inspect_read(addr, false));
         let now = config.cpu_cycles();
-        log::debug!("Event request ${trap:04X} at cycle {now}: {state:?}");
-        waits.count += 1;
-        waits.last_request = Some(now);
+        log::debug!("Event request ${trap:04X} by {application:?} at cycle {now}: {state:?}");
         // What can't be read counts as something to handle
-        if state.as_ref().is_some_and(|s| s.is_idle()) {
-            waits.idle_since.get_or_insert(now);
-        } else {
-            waits.idle_since = None;
-        }
+        let idle = state.as_ref().is_some_and(|s| s.is_idle());
+        waits.record(application.as_deref(), idle, now);
     }
 
     /// Gives the machine the sound output of the host, and each CD-ROM drive too, for audio CDs
@@ -1689,7 +1687,7 @@ impl Tickable for Emulator {
                     }
                     EmulatorCommand::ReadEventWaits => {
                         self.event_sender
-                            .send(EmulatorEvent::EventWaits(self.event_waits))?;
+                            .send(EmulatorEvent::EventWaits(self.event_waits.clone()))?;
                     }
                     EmulatorCommand::ReadMenuBar => {
                         let config = &mut self.config;

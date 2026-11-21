@@ -23,7 +23,7 @@ mod events;
 mod menu;
 mod window;
 
-pub use events::{EventState, read_event_state};
+pub use events::{EventState, read_application, read_event_state};
 pub use menu::{Menu, MenuBar, MenuItem, SystemMenu, read_menu_bar};
 pub use window::{
     Control, ControlHilite, Dialog, DialogItem, DialogItemKind, Window, WindowKind, WindowList,
@@ -151,11 +151,15 @@ impl<F: FnMut(Address) -> Option<u8>> Guest<F> {
 
     /// The name of the current application, whose low-memory globals these
     /// are: None before the first application has one, as while the system
-    /// starts up
+    /// starts up. Without the NULs that a desk accessory's name starts with,
+    /// as the Apple menu marks them.
     fn application(&mut self) -> Option<Option<String>> {
         // A Str31: a longer one isn't set yet
         Some(match self.u8(lowmem::CUR_AP_NAME)? {
-            ..=31 => Some(self.pstring(lowmem::CUR_AP_NAME)?),
+            ..=31 => {
+                let name = self.pstring(lowmem::CUR_AP_NAME)?;
+                Some(name.trim_start_matches('\0').to_owned())
+            }
             _ => None,
         })
     }

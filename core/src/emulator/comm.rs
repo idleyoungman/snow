@@ -283,12 +283,24 @@ pub struct GuestScreen {
 ///
 /// An application asks for an event once it has handled the last one, and
 /// under cooperative multitasking, other processes only run when the frontmost
-/// one asks. Requests that keep finding nothing mean that the guest waits for
-/// input: what the last input caused is done. While the guest makes no request
-/// at all, it is busy, as while an application starts up: see
-/// [`Self::is_idle`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// one asks. So the requests are kept by application, named by the one that is
+/// current when it asks: one that keeps finding nothing is waiting for input,
+/// whatever the others do meanwhile. While an application makes no request at
+/// all, it is busy, as while it starts up: see [`Self::is_idle`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventWaits {
+    /// Requests since tracking started, including those by no named
+    /// application
+    pub count: u64,
+    /// The application that made the last request with a name
+    pub last_application: Option<String>,
+    /// The requests by each application
+    pub applications: std::collections::BTreeMap<String, ApplicationWaits>,
+}
+
+/// The requests of one application: see [`EventWaits`]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApplicationWaits {
     /// Requests since tracking started
     pub count: u64,
     /// The cycle of the first of the requests, up to now, that found nothing
@@ -300,8 +312,42 @@ pub struct EventWaits {
 }
 
 impl EventWaits {
-    /// Whether, at cycle `now`, the guest has been waiting for input for at
-    /// least `settle` cycles since cycle `since` (such as that of the last
+    /// Notes a request at cycle `now` by `application`, which found nothing to
+    /// handle if `idle`
+    pub fn record(&mut self, application: Option<&str>, idle: bool, now: crate::tickable::Ticks) {
+        self.count += 1;
+        let Some(name) = application else {
+            return;
+        };
+        self.last_application = Some(name.to_owned());
+        let waits = self.applications.entry(name.to_owned()).or_default();
+        waits.count += 1;
+        waits.last_request = Some(now);
+        if idle {
+            waits.idle_since.get_or_insert(now);
+        } else {
+            waits.idle_since = None;
+        }
+    }
+
+    /// Whether the application is idle: see [`ApplicationWaits::is_idle`].
+    /// False if it hasn't made a request.
+    pub fn is_idle(
+        &self,
+        application: &str,
+        now: crate::tickable::Ticks,
+        since: crate::tickable::Ticks,
+        settle: crate::tickable::Ticks,
+    ) -> bool {
+        self.applications
+            .get(application)
+            .is_some_and(|w| w.is_idle(now, since, settle))
+    }
+}
+
+impl ApplicationWaits {
+    /// Whether, at cycle `now`, the application has been waiting for input for
+    /// at least `settle` cycles since cycle `since` (such as that of the last
     /// input), with a request in the last `settle` cycles.
     ///
     /// `settle` must be longer than the time input takes to reach the event
@@ -325,10 +371,10 @@ impl EventWaits {
 
 #[cfg(test)]
 mod event_waits_tests {
-    use super::EventWaits;
+    use super::{ApplicationWaits, EventWaits};
 
-    const fn waits(idle_since: Option<u64>, last_request: Option<u64>) -> EventWaits {
-        EventWaits {
+    const fn waits(idle_since: Option<u64>, last_request: Option<u64>) -> ApplicationWaits {
+        ApplicationWaits {
             count: 1,
             idle_since,
             last_request,
@@ -355,5 +401,29 @@ mod event_waits_tests {
     #[test]
     fn busy_after_a_request_with_something_to_handle() {
         assert!(!waits(None, Some(450)).is_idle(500, 0, 200));
+    }
+
+    #[test]
+    fn applications_are_kept_apart() {
+        let mut w = EventWaits::default();
+        w.record(Some("Finder"), true, 100);
+        // The application in front is busy, as while it launches; the Finder
+        // keeps asking in the background
+        w.record(Some("Calc"), false, 150);
+        w.record(Some("Finder"), true, 300);
+        assert!(w.is_idle("Finder", 400, 0, 200));
+        assert!(!w.is_idle("Calc", 400, 0, 200));
+        assert!(!w.is_idle("Other", 400, 0, 200));
+        assert_eq!(w.last_application.as_deref(), Some("Finder"));
+        assert_eq!(w.count, 3);
+    }
+
+    #[test]
+    fn a_request_by_no_named_application() {
+        let mut w = EventWaits::default();
+        w.record(None, true, 100);
+        assert_eq!(w.count, 1);
+        assert!(w.applications.is_empty());
+        assert_eq!(w.last_application, None);
     }
 }

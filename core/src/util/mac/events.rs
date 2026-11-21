@@ -40,6 +40,17 @@ const MAX_QUEUED: usize = 256;
 /// As for [`MAX_QUEUED`], for windows
 const MAX_WINDOWS: usize = 256;
 
+/// Reads the name of the current application: at an event request, the one asking.
+///
+/// Unlike [`read_event_state`] this doesn't depend on the queue or the window
+/// list holding together, so it names the requester when they don't.
+///
+/// `read` is as for [`read_event_state`]. Returns `None` if the name can't be
+/// read, and `Some(None)` before the first application has set one.
+pub fn read_application(read: impl FnMut(Address) -> Option<u8>) -> Option<Option<String>> {
+    Guest::new(read)?.application()
+}
+
 /// Reads what the guest has to handle: the events in the queue, and the
 /// windows to update.
 ///
@@ -122,6 +133,29 @@ mod tests {
 
     fn state(mem: &Memory) -> Option<EventState> {
         read_event_state(|addr| mem.get(&addr).copied())
+    }
+
+    #[test]
+    fn application_without_the_queue() {
+        let mut mem = memory();
+        // A corrupt queue: an entry that links to itself
+        put_long(&mut mem, 0x014C, 0x4000);
+        put_long(&mut mem, 0x4000, 0x4000);
+        assert_eq!(state(&mem), None);
+        assert_eq!(
+            read_application(|addr| mem.get(&addr).copied()),
+            Some(Some("Finder".to_string()))
+        );
+    }
+
+    #[test]
+    fn desk_accessory_name() {
+        let mut mem = memory();
+        put(&mut mem, 0x0910, b"\x0B\0Calculator");
+        assert_eq!(
+            state(&mem).unwrap().application.as_deref(),
+            Some("Calculator")
+        );
     }
 
     #[test]
