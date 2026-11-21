@@ -252,8 +252,6 @@ mod item_entry {
     pub const ITEM_DISABLE: u8 = 0x80;
 }
 
-/// The longest name `CurApName` holds (a Str31): a longer one isn't set yet
-const MAX_AP_NAME: u8 = 31;
 /// More windows than an application could have: a longer list is taken for a
 /// corrupt one.
 const MAX_WINDOWS: usize = 256;
@@ -274,10 +272,7 @@ const MAX_ITEM_TEXT: u32 = 32 * 1024;
 /// changes it may look like that.
 pub fn read_window_list(read: impl FnMut(Address) -> Option<u8>) -> Option<WindowList> {
     let mut guest = Guest::new(read)?;
-    let application = match guest.u8(lowmem::CUR_AP_NAME)? {
-        ..=MAX_AP_NAME => Some(guest.pstring(lowmem::CUR_AP_NAME)?),
-        _ => None,
-    };
+    let application = guest.application()?;
 
     let mut windows: Vec<Window> = Vec::new();
     let mut ptr = guest.ptr(lowmem::WINDOW_LIST)?;

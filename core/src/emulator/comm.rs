@@ -97,6 +97,9 @@ pub enum EmulatorCommand {
     /// Reads the Window Manager's window list of the current application:
     /// answered by [`EmulatorEvent::WindowList`]
     ReadWindowList,
+    /// Reads the Menu Manager's menu bar of the current application:
+    /// answered by [`EmulatorEvent::MenuBar`]
+    ReadMenuBar,
     /// Looks for bytes from an address on: answered by
     /// [`EmulatorEvent::MemorySearchResult`]
     MemorySearch {
@@ -234,6 +237,9 @@ pub enum EmulatorEvent {
     /// The current application's windows, front to back, if the window list
     /// can be read
     WindowList(Option<crate::util::mac::WindowList>),
+    /// The current application's menus, left to right, if the menu list can
+    /// be read
+    MenuBar(Option<crate::util::mac::MenuBar>),
     RecordedInput(InputRecording),
     InstructionHistory(Vec<HistoryEntry>),
     PeripheralDebug(DebuggableProperties),

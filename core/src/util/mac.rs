@@ -19,8 +19,10 @@ pub fn macroman_to_utf8(bytes: &[u8]) -> String {
         .collect()
 }
 
+mod menu;
 mod window;
 
+pub use menu::{Menu, MenuBar, MenuItem, SystemMenu, read_menu_bar};
 pub use window::{
     Control, ControlHilite, Dialog, DialogItem, DialogItemKind, Window, WindowKind, WindowList,
     read_window_list,
@@ -40,6 +42,12 @@ mod lowmem {
     pub const SCRAP_STATE: Address = 0x096A;
     /// Pointer to the frontmost window
     pub const WINDOW_LIST: Address = 0x09D6;
+    /// Handle to the desktop region: all screens, less the menu bar
+    pub const GRAY_RGN: Address = 0x09EE;
+    /// Handle to the menu list
+    pub const MENU_LIST: Address = 0x0A1C;
+    /// Height of the menu bar (word)
+    pub const MBAR_HEIGHT: Address = 0x0BAA;
     /// Current address mode (byte): zero for 24-bit
     pub const MMU32BIT: Address = 0x0CB2;
 }
@@ -130,6 +138,17 @@ impl<F: FnMut(Address) -> Option<u8>> Guest<F> {
         let len = self.handle_size(handle).filter(|&len| len <= max_len)?;
         let block = self.deref(handle)?;
         self.bytes(block, len)
+    }
+
+    /// The name of the current application, whose low-memory globals these
+    /// are: None before the first application has one, as while the system
+    /// starts up
+    fn application(&mut self) -> Option<Option<String>> {
+        // A Str31: a longer one isn't set yet
+        Some(match self.u8(lowmem::CUR_AP_NAME)? {
+            ..=31 => Some(self.pstring(lowmem::CUR_AP_NAME)?),
+            _ => None,
+        })
     }
 
     /// A Pascal string

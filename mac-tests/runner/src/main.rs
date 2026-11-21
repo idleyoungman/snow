@@ -21,6 +21,7 @@
 //!   Snow's disks are files mapped in memory, so what the guest writes is in the file at once.
 //! - `RUNNER_WINDOWS`: set to log the Window Manager's window list every 1/8 of the run, and at
 //!   the end
+//! - `RUNNER_MENUS`: the same, for the Menu Manager's menu bar
 //!
 //! Built with the `afp` feature, it puts the built-in AppleTalk node on SCC channel B (the
 //! printer port) when `SNOW_AFP_ROOT` is set, sharing that folder as a read-only AFP volume.
@@ -36,7 +37,7 @@ use snow_core::emulator::comm::{EmulatorCommand, EmulatorEvent, EmulatorSpeed};
 use snow_core::emulator::{Emulator, MachineConfig};
 use snow_core::mac::MacModel;
 use snow_core::tickable::{Tickable, Ticks};
-use snow_core::util::mac::WindowList;
+use snow_core::util::mac::{MenuBar, WindowList};
 
 fn save_png(path: &str, width: u16, height: u16, rgba: &[u8]) -> Result<()> {
     let mut encoder = png::Encoder::new(File::create(path)?, width.into(), height.into());
@@ -46,7 +47,6 @@ fn save_png(path: &str, width: u16, height: u16, rgba: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The value of an environment variable, if it is set
 fn log_windows(list: Option<&WindowList>) {
     let Some(list) = list else {
         log::info!("window list: unreadable");
@@ -97,6 +97,36 @@ fn log_windows(list: Option<&WindowList>) {
     }
 }
 
+fn log_menus(bar: Option<&MenuBar>) {
+    let Some(bar) = bar else {
+        log::info!("menu bar: unreadable");
+        return;
+    };
+    let application = bar.application.as_deref().unwrap_or("(no application yet)");
+    log::info!("menus of {application:?}: {}", bar.menus.len());
+    for menu in &bar.menus {
+        log::info!(
+            "  {:?} id={} enabled={} title={:?}",
+            menu.title.as_deref().unwrap_or("(icon)"),
+            menu.id,
+            menu.enabled,
+            menu.title_bounds
+        );
+        for item in &menu.items {
+            log::info!(
+                "    {} {:?} enabled={} key={:?} mark={:?} submenu={:?}",
+                item.number,
+                item.text,
+                item.enabled,
+                item.key_equivalent,
+                item.mark,
+                item.submenu
+            );
+        }
+    }
+}
+
+/// The value of an environment variable, if it is set
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
@@ -243,6 +273,7 @@ fn main() -> Result<()> {
 
     let shots = env("RUNNER_SHOTS").is_some();
     let windows = env("RUNNER_WINDOWS").is_some();
+    let menus = env("RUNNER_MENUS").is_some();
     let mut last_frame = None;
     let mut next_report = cycles / 8;
     let mut report = 0;
@@ -263,6 +294,7 @@ fn main() -> Result<()> {
                 }
                 EmulatorEvent::UserMessage(_, message) => log::info!("{message}"),
                 EmulatorEvent::WindowList(list) => log_windows(list.as_ref()),
+                EmulatorEvent::MenuBar(bar) => log_menus(bar.as_ref()),
                 _ => (),
             }
         }
@@ -274,6 +306,9 @@ fn main() -> Result<()> {
             }
             if windows {
                 cmd.send(EmulatorCommand::ReadWindowList)?;
+            }
+            if menus {
+                cmd.send(EmulatorCommand::ReadMenuBar)?;
             }
             next_report += cycles / 8;
             report += 1;
@@ -292,11 +327,16 @@ fn main() -> Result<()> {
 
     if windows {
         cmd.send(EmulatorCommand::ReadWindowList)?;
-        emu.tick(1, ())?;
-        while let Ok(event) = events.try_recv() {
-            if let EmulatorEvent::WindowList(list) = event {
-                log_windows(list.as_ref());
-            }
+    }
+    if menus {
+        cmd.send(EmulatorCommand::ReadMenuBar)?;
+    }
+    emu.tick(1, ())?;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            EmulatorEvent::WindowList(list) => log_windows(list.as_ref()),
+            EmulatorEvent::MenuBar(bar) => log_menus(bar.as_ref()),
+            _ => (),
         }
     }
 

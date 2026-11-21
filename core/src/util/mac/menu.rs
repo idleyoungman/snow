@@ -1,0 +1,516 @@
+//! The Menu Manager's menu bar, read from guest memory.
+
+use super::{Guest, Rect, lowmem, macroman_to_utf8};
+use crate::bus::Address;
+
+/// A menu of the menu bar
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    /// The MenuHandle
+    pub handle: Address,
+    pub id: i16,
+    /// None for a title drawn as an icon, as System 7's Help and Application
+    /// menus have. The Apple menu's is "\u{F8FF}", the Apple logo.
+    pub title: Option<String>,
+    /// The title in the menu bar, in global coordinates
+    pub title_bounds: Rect,
+    /// When the menu is disabled, all its items are, whatever their own flags
+    pub enabled: bool,
+    pub items: Vec<MenuItem>,
+}
+
+/// An item of a menu
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    /// The item number, from 1, as the Menu Manager calls them
+    pub number: i16,
+    pub text: String,
+    /// The item's own flag: see [`Menu::enabled`]
+    pub enabled: bool,
+    /// The character that, with Command, chooses the item
+    pub key_equivalent: Option<char>,
+    /// The mark in front of the item, such as a check mark
+    pub mark: Option<char>,
+    /// The menu ID of the submenu the item opens
+    pub submenu: Option<u8>,
+    /// The icon number, or 0 for none
+    pub icon: u8,
+    /// QuickDraw's style bits: bold, italic, underline, outline, shadow,
+    /// condense, extend
+    pub style: u8,
+}
+
+impl Menu {
+    /// Which of the menus System 7 adds to the right of the menu bar this is
+    pub const fn system_menu(&self) -> Option<SystemMenu> {
+        match self.id {
+            menu_info::HELP_MENU_ID => Some(SystemMenu::Help),
+            menu_info::APPLICATION_MENU_ID => Some(SystemMenu::Application),
+            _ => None,
+        }
+    }
+}
+
+/// A menu that System 7 adds to the right of every application's menu bar
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemMenu {
+    /// Balloon Help and Apple Guide
+    Help,
+    /// The process menu: hide and show applications, switch between them
+    Application,
+}
+
+impl MenuItem {
+    /// Whether the item is a dividing line: the Menu Manager draws one for an
+    /// item whose text starts with a hyphen
+    pub fn is_separator(&self) -> bool {
+        self.text.starts_with('-')
+    }
+}
+
+/// The current application's menu bar
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuBar {
+    /// As for [`super::WindowList::application`]
+    pub application: Option<String>,
+    /// The height of the menu bar, in pixels
+    pub height: i16,
+    /// Left to right
+    pub menus: Vec<Menu>,
+}
+
+/// Field offsets of the menu list: a header, then an entry for each menu of
+/// the menu bar, then the hierarchical and pop-up menus (not read)
+mod menu_list {
+    use crate::bus::Address;
+
+    /// Offset of the last menu's entry
+    pub const LAST_MENU: Address = 0x00;
+    /// Right edge of the titles laid out from the left. Under System 7, the
+    /// Help and Application menus' titles are past it, at the right edge of
+    /// the menu bar.
+    pub const LAST_RIGHT: Address = 0x02;
+    pub const FIRST_ENTRY: Address = 0x06;
+    pub const ENTRY_LEN: Address = 6;
+    /// MenuHandle, then the left edge of the title (word)
+    pub const ENTRY_MENU_LEFT: Address = 0x04;
+}
+
+/// Field offsets of a MenuInfo record
+mod menu_info {
+    pub const MENU_ID: usize = 0x00;
+    pub const ENABLE_FLAGS: usize = 0x0A;
+    /// The title (a Pascal string), then the items, then a zero byte
+    pub const MENU_DATA: usize = 0x0E;
+    /// After each item's text: icon, key equivalent, mark, style
+    pub const ITEM_ATTRIBUTES: usize = 4;
+    /// Items past the 31st have no enable flag, and are always enabled
+    pub const FLAGGED_ITEMS: i16 = 31;
+    /// The key equivalent of an item that opens a submenu, whose menu ID is
+    /// then in the mark
+    pub const H_MENU_CMD: u8 = 0x1B;
+    /// A title of this byte, then 4 bytes, is an icon: a handle to an icon
+    /// suite
+    pub const ICON_TITLE: u8 = 0x01;
+    pub const ICON_TITLE_LEN: usize = 5;
+    /// kHMHelpMenuID
+    pub const HELP_MENU_ID: i16 = -16490;
+    /// kApplicationMenuID
+    pub const APPLICATION_MENU_ID: i16 = -16489;
+}
+
+/// More menus than a menu bar could have: a longer list is taken for a
+/// corrupt one.
+const MAX_MENUS: Address = 256;
+/// The largest MenuInfo read
+const MAX_MENU_INFO: u32 = 64 * 1024;
+
+/// Reads the menu bar of the Classic Mac OS Menu Manager: the menus of the
+/// current application, with their items.
+///
+/// `read` reads a byte of memory at a logical address. Returns `None` if
+/// anything the menu list refers to can't be read, or if it doesn't hold
+/// together. Hierarchical and pop-up menus aren't read.
+pub fn read_menu_bar(read: impl FnMut(Address) -> Option<u8>) -> Option<MenuBar> {
+    use menu_list::*;
+
+    let mut guest = Guest::new(read)?;
+    let application = guest.application()?;
+    let height = guest.i16(lowmem::MBAR_HEIGHT)?;
+    let list = guest.ptr(lowmem::MENU_LIST)?;
+    let list = guest.deref(list)?;
+
+    let last_menu = guest.u16(list.wrapping_add(LAST_MENU))?;
+    let last_right = guest.i16(list.wrapping_add(LAST_RIGHT))?;
+    let last_menu = Address::from(last_menu);
+    if last_menu % ENTRY_LEN != 0 || last_menu / ENTRY_LEN > MAX_MENUS {
+        return None;
+    }
+
+    let count = last_menu / ENTRY_LEN;
+    let mut entries = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let entry = list.wrapping_add(FIRST_ENTRY + i * ENTRY_LEN);
+        let handle = guest.ptr(entry)?;
+        let left = guest.i16(entry.wrapping_add(ENTRY_MENU_LEFT))?;
+        entries.push((handle, left));
+    }
+
+    // The right edge of the menu bar, past which the titles at its right end
+    let screen_right = guest
+        .region_bounds(lowmem::GRAY_RGN)?
+        .map_or(last_right, |r| r.right);
+
+    let mut menus = Vec::with_capacity(entries.len());
+    for (i, &(handle, left)) in entries.iter().enumerate() {
+        // A title ends where the next one starts, unless it is the last of
+        // those laid out from the left, or the last of those at the right
+        let next = entries.get(i + 1).map(|&(_, l)| l).filter(|&l| l > left);
+        let right = match next {
+            Some(next) if left >= last_right || next <= last_right => next,
+            _ if left < last_right => last_right,
+            _ => screen_right,
+        };
+        let title_bounds = Rect {
+            top: 0,
+            left,
+            bottom: height,
+            right,
+        };
+        let info = guest.handle_bytes(handle, MAX_MENU_INFO)?;
+        menus.push(parse_menu(handle, &info, title_bounds)?);
+    }
+    Some(MenuBar {
+        application,
+        height,
+        menus,
+    })
+}
+
+fn parse_menu(handle: Address, info: &[u8], title_bounds: Rect) -> Option<Menu> {
+    use menu_info::*;
+
+    let id = i16::from_be_bytes(info.get(MENU_ID..MENU_ID + 2)?.try_into().ok()?);
+    let flags = u32::from_be_bytes(info.get(ENABLE_FLAGS..ENABLE_FLAGS + 4)?.try_into().ok()?);
+    let (title, mut pos) = pstring_at(info, MENU_DATA)?;
+    let icon_title =
+        info.get(MENU_DATA..MENU_DATA + 2) == Some(&[ICON_TITLE_LEN as u8, ICON_TITLE][..]);
+
+    let mut items = Vec::new();
+    for number in 1.. {
+        let len = *info.get(pos)?;
+        if len == 0 {
+            break;
+        }
+        let (text, end) = pstring_at(info, pos)?;
+        let [icon, key, mark, style] = info.get(end..end + ITEM_ATTRIBUTES)?.try_into().ok()?;
+        let submenu = key == H_MENU_CMD;
+        items.push(MenuItem {
+            number,
+            text,
+            enabled: number > FLAGGED_ITEMS || flags & (1 << number) != 0,
+            // Codes below a space are the Menu Manager's, not keys
+            key_equivalent: (key >= 0x20).then(|| menu_char(key)),
+            mark: (!submenu && mark != 0).then(|| menu_char(mark)),
+            submenu: submenu.then_some(mark),
+            icon,
+            style,
+        });
+        pos = end + ITEM_ATTRIBUTES;
+    }
+    Some(Menu {
+        handle,
+        id,
+        title: (!icon_title).then_some(title),
+        title_bounds,
+        enabled: flags & 1 != 0,
+        items,
+    })
+}
+
+/// The Pascal string at `pos` of `bytes`, with its characters as the system
+/// font draws them in menus, and the position after it
+fn pstring_at(bytes: &[u8], pos: usize) -> Option<(String, usize)> {
+    let len = usize::from(*bytes.get(pos)?);
+    let end = pos + 1 + len;
+    let text = bytes
+        .get(pos + 1..end)?
+        .iter()
+        .map(|&b| menu_char(b))
+        .collect();
+    Some((text, end))
+}
+
+/// A character as the system font draws it: its codes below a space hold the
+/// symbols of menus
+fn menu_char(byte: u8) -> char {
+    match byte {
+        0x11 => '\u{2318}', // commandMark
+        0x12 => '\u{2713}', // checkMark
+        0x13 => '\u{25C6}', // diamondMark
+        0x14 => '\u{F8FF}', // appleMark
+        _ => macroman_to_utf8(&[byte]).chars().next().unwrap_or('?'),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    type Memory = HashMap<u32, u8>;
+
+    fn put(mem: &mut Memory, addr: u32, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            mem.insert(addr + i as u32, b);
+        }
+    }
+
+    /// A relocatable block of a 32-bit zone at `block`, of `data`
+    fn put_block(mem: &mut Memory, handle: u32, block: u32, data: &[u8]) {
+        let physical = (12 + data.len() as u32 + 3) & !3;
+        let correction = physical - 12 - data.len() as u32;
+        put(mem, block - 12, &[0x80, 0, 0, correction as u8]);
+        put(mem, block - 8, &physical.to_be_bytes());
+        put(mem, block, data);
+        put(mem, handle, &block.to_be_bytes());
+    }
+
+    /// A MenuInfo of `id`, `flags`, `title` and items of (text, icon, key,
+    /// mark, style)
+    fn menu_info(id: i16, flags: u32, title: &[u8], items: &[(&[u8], [u8; 4])]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&id.to_be_bytes());
+        data.extend_from_slice(&[0; 8]);
+        data.extend_from_slice(&flags.to_be_bytes());
+        data.push(title.len() as u8);
+        data.extend_from_slice(title);
+        for (text, attributes) in items {
+            data.push(text.len() as u8);
+            data.extend_from_slice(text);
+            data.extend_from_slice(attributes);
+        }
+        data.push(0);
+        data
+    }
+
+    /// 32-bit mode, the Finder current, a menu bar of 20 pixels with the
+    /// Apple menu and a File menu
+    fn memory() -> Memory {
+        let mut mem = HashMap::new();
+        put(&mut mem, 0x0CB2, &[1]);
+        put(&mut mem, 0x0910, b"\x06Finder");
+        put(&mut mem, 0x0BAA, &20_i16.to_be_bytes());
+        put(&mut mem, 0x0A1C, &0x1000_u32.to_be_bytes());
+        // No desktop region
+        put(&mut mem, 0x09EE, &[0; 4]);
+
+        let mut list = Vec::new();
+        list.extend_from_slice(&12_u16.to_be_bytes());
+        list.extend_from_slice(&80_i16.to_be_bytes());
+        list.extend_from_slice(&[0, 0]);
+        list.extend_from_slice(&0x1004_u32.to_be_bytes());
+        list.extend_from_slice(&10_i16.to_be_bytes());
+        list.extend_from_slice(&0x1008_u32.to_be_bytes());
+        list.extend_from_slice(&40_i16.to_be_bytes());
+        put_block(&mut mem, 0x1000, 0x2000, &list);
+
+        let apple = menu_info(
+            128,
+            0b011,
+            b"\x14",
+            &[(b"About This Macintosh\xC9", [0; 4]), (b"-", [0; 4])],
+        );
+        put_block(&mut mem, 0x1004, 0x3000, &apple);
+        let file = menu_info(
+            129,
+            0b1011,
+            b"File",
+            &[
+                (b"New Folder", [0, b'N', 0, 0]),
+                (b"Open", [0, b'O', 0x12, 1]),
+                (b"Print", [0, b'P', 0, 0]),
+                (b"Sharing", [0, 0x1B, 200, 0]),
+            ],
+        );
+        put_block(&mut mem, 0x1008, 0x4000, &file);
+        mem
+    }
+
+    fn menu_bar(mem: &Memory) -> Option<MenuBar> {
+        read_menu_bar(|addr| mem.get(&addr).copied())
+    }
+
+    const fn title(left: i16, right: i16) -> Rect {
+        Rect {
+            top: 0,
+            left,
+            bottom: 20,
+            right,
+        }
+    }
+
+    fn item(number: i16, text: &str, enabled: bool) -> MenuItem {
+        MenuItem {
+            number,
+            text: text.to_string(),
+            enabled,
+            key_equivalent: None,
+            mark: None,
+            submenu: None,
+            icon: 0,
+            style: 0,
+        }
+    }
+
+    #[test]
+    fn menus_left_to_right() {
+        let bar = menu_bar(&memory()).unwrap();
+        assert_eq!(bar.application.as_deref(), Some("Finder"));
+        assert_eq!(bar.height, 20);
+        assert_eq!(
+            bar.menus,
+            vec![
+                Menu {
+                    handle: 0x1004,
+                    id: 128,
+                    title: Some("\u{F8FF}".to_string()),
+                    title_bounds: title(10, 40),
+                    enabled: true,
+                    items: vec![item(1, "About This Macintosh…", true), item(2, "-", false),],
+                },
+                Menu {
+                    handle: 0x1008,
+                    id: 129,
+                    title: Some("File".to_string()),
+                    title_bounds: title(40, 80),
+                    enabled: true,
+                    items: vec![
+                        MenuItem {
+                            key_equivalent: Some('N'),
+                            ..item(1, "New Folder", true)
+                        },
+                        MenuItem {
+                            key_equivalent: Some('O'),
+                            mark: Some('\u{2713}'),
+                            style: 1,
+                            ..item(2, "Open", false)
+                        },
+                        MenuItem {
+                            key_equivalent: Some('P'),
+                            ..item(3, "Print", true)
+                        },
+                        MenuItem {
+                            submenu: Some(200),
+                            ..item(4, "Sharing", false)
+                        },
+                    ],
+                },
+            ]
+        );
+        assert!(bar.menus[0].items[1].is_separator());
+        assert!(!bar.menus[1].items[1].is_separator());
+        assert_eq!(bar.menus[1].system_menu(), None);
+    }
+
+    /// System 7's Help and Application menus after File, at the right of a
+    /// screen 640 pixels wide
+    fn system_7_memory() -> Memory {
+        let mut mem = memory();
+        let mut list = Vec::new();
+        list.extend_from_slice(&24_u16.to_be_bytes());
+        list.extend_from_slice(&80_i16.to_be_bytes());
+        list.extend_from_slice(&[0, 0]);
+        for (handle, left) in [
+            (0x1004_u32, 10_i16),
+            (0x1008, 40),
+            (0x100C, 573),
+            (0x1010, 601),
+        ] {
+            list.extend_from_slice(&handle.to_be_bytes());
+            list.extend_from_slice(&left.to_be_bytes());
+        }
+        put_block(&mut mem, 0x1000, 0x2000, &list);
+        let icon = [1, 0, 0x12, 0x34, 0x56];
+        let help = menu_info(-16490, 1, &icon, &[(b"Show Balloons", [0; 4])]);
+        put_block(&mut mem, 0x100C, 0x5000, &help);
+        let app = menu_info(-16489, 1, &icon, &[(b"-", [0; 4])]);
+        put_block(&mut mem, 0x1010, 0x6000, &app);
+        put(&mut mem, 0x09EE, &0x1014_u32.to_be_bytes());
+        put_block(
+            &mut mem,
+            0x1014,
+            0x7000,
+            &[0, 10, 0, 0, 0, 0, 1, 224, 2, 128],
+        );
+        mem
+    }
+
+    #[test]
+    fn system_7_menus_at_the_right() {
+        let bar = menu_bar(&system_7_memory()).unwrap();
+        let titles: Vec<_> = bar
+            .menus
+            .iter()
+            .map(|m| (m.title.clone(), m.title_bounds))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                (Some("\u{F8FF}".to_string()), title(10, 40)),
+                (Some("File".to_string()), title(40, 80)),
+                (None, title(573, 601)),
+                (None, title(601, 640)),
+            ]
+        );
+        assert_eq!(bar.menus[2].system_menu(), Some(SystemMenu::Help));
+        assert_eq!(bar.menus[3].system_menu(), Some(SystemMenu::Application));
+        assert!(bar.menus[3].items[0].is_separator());
+    }
+
+    #[test]
+    fn items_past_31_are_enabled() {
+        let mut mem = memory();
+        let items: Vec<(&[u8], [u8; 4])> = (0..33).map(|_| (&b"x"[..], [0; 4])).collect();
+        put_block(
+            &mut mem,
+            0x1008,
+            0x4000,
+            &menu_info(129, 0, b"Many", &items),
+        );
+        let menu = &menu_bar(&mem).unwrap().menus[1];
+        assert!(!menu.enabled);
+        assert!(!menu.items[30].enabled);
+        assert!(menu.items[31].enabled);
+    }
+
+    #[test]
+    fn empty_menu_bar() {
+        let mut mem = memory();
+        put(&mut mem, 0x2000, &[0, 0]);
+        assert_eq!(menu_bar(&mem).map(|b| b.menus), Some(vec![]));
+    }
+
+    #[test]
+    fn misaligned_last_menu() {
+        let mut mem = memory();
+        put(&mut mem, 0x2000, &[0, 13]);
+        assert_eq!(menu_bar(&mem), None);
+    }
+
+    #[test]
+    fn unterminated_items() {
+        let mut mem = memory();
+        let mut file = menu_info(129, 0, b"File", &[(b"New", [0; 4])]);
+        file.pop();
+        put_block(&mut mem, 0x1008, 0x4000, &file);
+        assert_eq!(menu_bar(&mem), None);
+    }
+
+    #[test]
+    fn purged_menu() {
+        let mut mem = memory();
+        put(&mut mem, 0x1008, &[0; 4]);
+        assert_eq!(menu_bar(&mem), None);
+    }
+}

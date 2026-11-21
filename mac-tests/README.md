@@ -63,6 +63,7 @@ the environment:
 | `RUNNER_SHOTS` | Set: a frame every 1/8 of the run too, as `<screenshot>-<n>.png` |
 | `RUNNER_UNTIL` | A text the guest writes when it is done: the run stops once the disk at ID 0 holds it more times than at the start |
 | `RUNNER_WINDOWS` | Set: log the Window Manager's window list (title, kind, bounds), with each window's controls and each dialog's items every 1/8 of the run, and at the end |
+| `RUNNER_MENUS` | Set: the same for the Menu Manager's menu bar (titles and their bounds, items, key equivalents, marks) |
 
 `RUST_LOG` sets the emulator's log level, as for Snow itself.
 
