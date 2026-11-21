@@ -333,8 +333,10 @@ that `state` reads:
 - Settings...: a modal dialog with an edit field "Name" and a check box "Shout" (the name is shown
   in capitals); OK keeps the changes, Cancel doesn't;
 - About: an alert;
-- a Test menu to make it fail: "Illegal Instruction" (an `illegal` instruction) and "Hang" (a loop
-  that never asks for an event).
+- a Test menu to make it fail: "Illegal Instruction" (an `illegal` instruction), "Hang" (a loop
+  that never asks for an event), "Bus Error" (a read at an unmapped address, `0xF1FFFFFF`) and
+  "Address Error" (a call to the odd address `0x1001`; the 68040 allows odd data addresses, so an
+  odd instruction fetch is what faults).
 
 It asks for events with `WaitNextEvent` and handles update events, so it reads as idle when it
 waits for input. Closing the window quits too.
@@ -375,11 +377,13 @@ Its Test menu showed what failures look like, and led to [Why a wait times out](
 - "Illegal Instruction": System 7.5 catches it, quits LoopTest and the Finder shows the alert "The
   application “LoopTest” has unexpectedly quit, because an error of type 3 occurred." It is not a
   bomb with a Restart button, and the Mac stays usable;
+- "Bus Error" and "Address Error" end the same way, with "an error of type 1" and "type 2" in the
+  alert (the illegal instruction is type 3). Each is a crash of the application only; the Mac stays
+  usable;
 - "Hang": the window stays as it was, which looks the same as a healthy program doing work.
 
 Not tried: dragging the window, Cmd-R and Cmd-comma, the Edit menu, the close box, desk
-accessories, and any error but the illegal instruction (a bus error, an address error, a system
-error that does show a bomb).
+accessories, and a system error that does show a bomb.
 
 ## Why a wait times out
 
@@ -401,7 +405,8 @@ the alert's text item held only "^0" before. A string it can't read stays as the
 
 Checked live with LoopTest, over the MCP protocol: "Illegal Instruction" gave "LoopTest is no
 longer running: it last asked for an event 302318897 cycles ago and Finder is the current process,
-so it quit or crashed", and "Hang" gave "LoopTest has not asked for an event for 302184554 cycles:
+so it quit or crashed", and "Bus Error" and "Address Error" gave the same, with the error type
+(1 and 2) in the alert's text. "Hang" gave "LoopTest has not asked for an event for 302184554 cycles:
 it is hung, or busy without asking". The "still asking" case is from the `Launcher` sample before
 its update events were fixed; it isn't covered live, only by the unit tests.
 
@@ -475,9 +480,9 @@ rest is coverage that can grow as programs need it.
 
 **Failures and results**
 - A crash is recognised only when a wait times out ([Why a wait times out](#why-a-wait-times-out)),
-  and only the illegal instruction has been tried. The loop doesn't stop when the guest crashes, a
-  hang can't be told from work done without asking, and a system error that shows a bomb isn't
-  recognised.
+  and only the illegal instruction, the bus error and the address error have been tried. The loop
+  doesn't stop when the guest crashes, a hang can't be told from work done without asking, and a
+  system error that shows a bomb isn't recognised.
 - No exit status or program output. Files a program writes stay in the guest's disk cache until a
   shutdown, so they can only be read with `hcopy` after a clean one.
 - No debugger: registers, memory, breakpoints, trap history.

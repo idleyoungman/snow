@@ -11,8 +11,9 @@
  *  - Settings...: a modal dialog with an edit field "Name" and a check box
  *    "Shout" (the name is shown in capitals); OK keeps the changes
  *  - About: an alert
- *  - Test menu: Illegal Instruction (a system error, "bomb") and Hang (a loop
- *    that never asks for an event), to see how the loop shows a failure
+ *  - Test menu: Illegal Instruction, Bus Error and Address Error (system
+ *    errors), and Hang (a loop that never asks for an event), to see how the
+ *    loop shows a failure
  *
  * It handles update events, and asks for events with WaitNextEvent, so it
  * reads as idle when it waits for input. Closing the window quits.
@@ -176,6 +177,15 @@ static void DoMenu(long choice)
         else if (item == 2)
             for (;;)
                 ;
+        else if (item == 3) {
+            /* Nothing answers at this address */
+            volatile char c = *(volatile char *)0xF1FFFFFF;
+            (void)c;
+        } else if (item == 4) {
+            /* An odd instruction address: the 68040 allows odd data
+               addresses, but not this */
+            ((void (*)(void))0x00001001)();
+        }
         break;
     }
     HiliteMenu(0);
@@ -243,7 +253,7 @@ static void MakeMenus(void)
     InsertMenu(apple, 0);
     InsertMenu(file, 0);
     InsertMenu(edit, 0);
-    AppendMenu(test, "\pIllegal Instruction;Hang");
+    AppendMenu(test, "\pIllegal Instruction;Hang;Bus Error;Address Error");
     InsertMenu(test, 0);
     DrawMenuBar();
 }
