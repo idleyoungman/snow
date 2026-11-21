@@ -183,13 +183,16 @@ Checked live:
   run folder, started by the Finder, and read as an application with a window "untitled 1";
 - `StuffIt Expander™`, whose name isn't ASCII, deployed and went idle. With the name decoded as
   UTF-8 lossily, as before, the same deploy timed out;
-- a second deploy made a second folder, and the base images were as they were.
+- a second deploy made a second folder, and the base images were as they were;
+- `Dialog.bin`, the Retro68 sample (built as in [Building Retro68](#building-retro68), against
+  Apple's Universal Interfaces), deployed and went idle in the Startup Items launch. `state` read
+  its dialog items; `click_item` on "Check Box" and "Radio 2" changed their values (Radio 1
+  cleared), and `type_text` changed the edit item's text from "Edit Text Item" to "hello".
 
-**Not checked:** a program built by Retro68, as it isn't built here yet. Its output is a MacBinary
-like these, but a Retro68 application is a different program, so the first real one may show
-what's missing (memory partition, 68020 code, the Startup Items launch of an application that
-wants a document). `cargo test` makes folders in `snow-mcp-tests` in the temporary directory,
-which it leaves.
+**Not checked:** an application built from our own source, as only Retro68's samples have been
+deployed; "Quit" in the sample; and the Startup Items launch of an application that wants a
+document. `cargo test` makes folders in `snow-mcp-tests` in the temporary directory, which it
+leaves.
 
 Not done, in rough order of what a development loop would want next:
 - **Getting results out.** A program that writes a file (as the mac-tests testers do) leaves it
@@ -202,6 +205,68 @@ Not done, in rough order of what a development loop would want next:
   relies on Finder behaviour, and a crash still means a reboot.
 - A launch of other kinds: a document opened with the program, a System 6 disk (no Startup Items:
   put the program at the root and start it by name).
+
+## Building Retro68
+
+`deploy` needs a MacBinary that Retro68 built. This is how the toolchain was built here, on macOS
+(Apple Silicon), in `~/src/github.com/autc04/Retro68-build`, next to the source.
+
+**Dependencies.** Homebrew's `boost cmake gmp mpfr libmpc`, and `bison` and `texinfo`. The
+bison that macOS ships is 2.3 and Retro68 wants 3.0.2 or later; Homebrew's is keg-only, so it has
+to be put first on the `PATH` for the build, as below. Retro68's `multiversal` submodule must be
+checked out: `git submodule update --init`.
+
+**Build:**
+
+```sh
+brew install bison texinfo
+mkdir ../Retro68-build && cd ../Retro68-build
+PATH="$(brew --prefix bison)/bin:$(brew --prefix texinfo)/bin:$PATH" \
+    ../Retro68/build-toolchain.bash
+```
+
+That builds the 68K, PowerPC and Carbon toolchains with the open-source Multiversal Interfaces,
+which is enough to build and deploy a program. It takes a while, and puts the samples (for
+example `build-target/Samples/Dialog/Dialog.bin`) in the build folder.
+
+**Apple's Universal Interfaces (optional).** They are more complete than the Multiversal ones, and
+come with Apple's MPW 3.5 Golden Master disk image, `MPW-GM.img.bin`, which isn't redistributable.
+The toolchain's own `ConvertDiskImage` and `hcopy` unpack it, so this comes after the first
+build. hfsutils keeps its current volume in `~/.hcwd`, so give it a `HOME` of its own:
+
+```sh
+T=…/Retro68-build/toolchain/bin
+D=…/Retro68/InterfacesAndLibraries
+export HOME=$(mktemp -d)                 # for hfsutils only; use a new shell
+$T/ConvertDiskImage ~/Downloads/mpw-gm.img__0.bin decoded.dsk >/dev/null
+$T/hmount decoded.dsk
+B='MPW-GM:MPW-GM:Interfaces&Libraries'
+mkdir -p $D/CIncludes $D/RIncludes $D/Libraries/{Libraries,PPCLibraries,SharedLibraries}
+$T/hcopy -t "$B:Interfaces:CIncludes:*.h" $D/CIncludes/
+$T/hcopy -t "$B:Interfaces:RIncludes:*.r" $D/RIncludes/
+$T/hcopy -r "$B:Libraries:Libraries:*.o"   $D/Libraries/Libraries/
+$T/hcopy -r "$B:Libraries:PPCLibraries:*"  $D/Libraries/PPCLibraries/
+$T/hcopy -m "$B:Libraries:SharedLibraries:*" $D/Libraries/SharedLibraries/
+```
+
+Then run the build again from the build folder, with the same `PATH`, and
+`build-toolchain.bash --skip-thirdparty`, which doesn't rebuild gcc. It reports "Using Apple's
+Universal Interfaces" and rebuilds the samples against them. (The `*.o` pattern for
+`PPCLibraries` fails in `hcopy` with "globbing error"; `*` works.)
+
+**A rerun needs a fix to Retro68.** `removeConflictingHeaders` in `interfaces-and-libraries.sh`
+copies `strings.h` to `bsdstrings.h` and then deletes `Strings.h`, which on a case-insensitive
+file system also deletes newlib's `strings.h`. It runs more than once in a build, and the second
+call fails with `cp: …/include/strings.h: No such file or directory`. The change is to copy only
+if `bsdstrings.h` isn't there yet:
+
+```sh
+[ -e "$1/bsdstrings.h" ] || cp "$1/strings.h" "$1/bsdstrings.h"
+```
+
+It is committed on a local branch of the Retro68 clone here, not upstream. Without it the second
+build fails, and restoring `strings.h` from `bsdstrings.h` by hand doesn't help, as the same run
+deletes it again.
 
 ## Test setup
 
@@ -255,10 +320,11 @@ In rough order:
    debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
    (a bomb alert, or a bus error). `snow-drive` could become a thin command-line client of the
    crate's `Driver`.
-4. **Build and deploy a real Retro68 application.** Build the toolchain, make an application that
-   shows a window and a dialog, and drive it with the tools. What a Retro68 program needs that
-   SimpleText doesn't will show here. Then the items under [The deploy loop](#the-deploy-loop):
-   results out, output and exit status, no reboot.
+4. **Deploy an application of our own.** The toolchain is built
+   ([Building Retro68](#building-retro68)) and Retro68's `Dialog` sample deploys and is driven by
+   the tools. Next is a program written for this, one that shows a window and a dialog, to find what
+   a real one needs that the sample doesn't. Then the items under
+   [The deploy loop](#the-deploy-loop): results out, output and exit status, no reboot.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
    window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
