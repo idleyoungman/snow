@@ -50,6 +50,9 @@ mod lowmem {
     pub const GRAY_RGN: Address = 0x09EE;
     /// Handle to the menu list
     pub const MENU_LIST: Address = 0x0A1C;
+    /// The Dialog Manager's four parameter strings, set by `ParamText`: a
+    /// handle to a Pascal string each
+    pub const DA_STRINGS: Address = 0x0AA0;
     /// The menu and item the mouse was last on while a menu was pulled down
     /// (two words)
     pub const MENU_DISABLE: Address = 0x0B54;
@@ -162,6 +165,15 @@ impl<F: FnMut(Address) -> Option<u8>> Guest<F> {
             }
             _ => None,
         })
+    }
+
+    /// The Dialog Manager's parameter string `n` (0 to 3), which `ParamText`
+    /// sets: empty if it never has. None if it can't be read.
+    fn param_text(&mut self, n: u32) -> Option<String> {
+        match self.ptr(lowmem::DA_STRINGS.wrapping_add(4 * n))? {
+            0 => Some(String::new()),
+            handle => self.deref(handle).and_then(|s| self.pstring(s)),
+        }
     }
 
     /// A Pascal string

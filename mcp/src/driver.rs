@@ -21,6 +21,7 @@ use snow_core::renderer::DisplayBuffer;
 use snow_core::tickable::Tickable;
 use snow_core::util::mac::{Menu, MenuBar, Rect, Window, WindowList};
 
+use crate::diagnosis::diagnose;
 use crate::keys;
 
 /// Cycles for the guest to see input before the next: the cursor only moves,
@@ -287,11 +288,17 @@ impl Driver {
                 }
             }
             if now - start >= budget {
+                let name = application.or(waits.last_application.as_deref());
+                let why = match name {
+                    Some(name) => {
+                        let current = self.windows(None, 0).ok().and_then(|l| l.application);
+                        diagnose(name, current.as_deref(), &waits, now).message(name)
+                    }
+                    None => "no application has asked for an event".to_string(),
+                };
                 return Err(Timeout(format!(
-                    "{} not idle after {budget} cycles",
-                    application
-                        .or(waits.last_application.as_deref())
-                        .unwrap_or("no application")
+                    "{} not idle after {budget} cycles: {why}",
+                    name.unwrap_or("no application")
                 ))
                 .into());
             }

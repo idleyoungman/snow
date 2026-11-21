@@ -11,6 +11,8 @@
  *  - Settings...: a modal dialog with an edit field "Name" and a check box
  *    "Shout" (the name is shown in capitals); OK keeps the changes
  *  - About: an alert
+ *  - Test menu: Illegal Instruction (a system error, "bomb") and Hang (a loop
+ *    that never asks for an event), to see how the loop shows a failure
  *
  * It handles update events, and asks for events with WaitNextEvent, so it
  * reads as idle when it waits for input. Closing the window quits.
@@ -33,6 +35,7 @@ enum {
     kAppleMenu = 128,
     kFileMenu = 129,
     kEditMenu = 130,
+    kTestMenu = 131,
 
     kAboutAlert = 129,
     kSettingsDialog = 130,
@@ -167,6 +170,13 @@ static void DoMenu(long choice)
     case kEditMenu:
         SystemEdit(item - 1);
         break;
+    case kTestMenu:
+        if (item == 1)
+            __asm__ volatile("illegal");
+        else if (item == 2)
+            for (;;)
+                ;
+        break;
     }
     HiliteMenu(0);
 }
@@ -224,6 +234,7 @@ static void MakeMenus(void)
     MenuHandle apple = NewMenu(kAppleMenu, "\p\024");
     MenuHandle file = NewMenu(kFileMenu, "\pFile");
     MenuHandle edit = NewMenu(kEditMenu, "\pEdit");
+    MenuHandle test = NewMenu(kTestMenu, "\pTest");
 
     AppendMenu(apple, "\pAbout LoopTest...;(-");
     AppendResMenu(apple, 'DRVR');
@@ -232,6 +243,8 @@ static void MakeMenus(void)
     InsertMenu(apple, 0);
     InsertMenu(file, 0);
     InsertMenu(edit, 0);
+    AppendMenu(test, "\pIllegal Instruction;Hang");
+    InsertMenu(test, 0);
     DrawMenuBar();
 }
 

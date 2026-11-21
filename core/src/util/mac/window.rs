@@ -402,6 +402,29 @@ fn read_dialog<F: FnMut(Address) -> Option<u8>>(
     })
 }
 
+/// The text of a static text item as the Dialog Manager draws it: `^0` to
+/// `^3` stand for the strings `ParamText` set, as in the alert that says an
+/// application "has unexpectedly quit". A string that can't be read is left
+/// as the placeholder.
+fn substitute_params<F: FnMut(Address) -> Option<u8>>(guest: &mut Guest<F>, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let param = chars.peek().and_then(|d| d.to_digit(10)).filter(|&n| n < 4);
+        match (c, param) {
+            ('^', Some(n)) => {
+                chars.next();
+                match guest.param_text(n) {
+                    Some(s) => out.push_str(&s),
+                    None => out.push_str(&format!("^{n}")),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn read_items<F: FnMut(Address) -> Option<u8>>(
     guest: &mut Guest<F>,
     handle: Address,
@@ -431,9 +454,13 @@ fn read_items<F: FnMut(Address) -> Option<u8>>(
             text: match (kind.is_text(), item_handle) {
                 (false, _) => None,
                 (true, 0) => Some(String::new()),
-                (true, h) => Some(super::macroman_to_utf8(
-                    &guest.handle_bytes(h, MAX_ITEM_TEXT)?,
-                )),
+                (true, h) => {
+                    let text = super::macroman_to_utf8(&guest.handle_bytes(h, MAX_ITEM_TEXT)?);
+                    Some(match kind {
+                        DialogItemKind::StaticText => substitute_params(guest, &text),
+                        _ => text,
+                    })
+                }
             },
             control: kind.is_control().then_some(item_handle).filter(|&h| h != 0),
         });
@@ -721,6 +748,33 @@ mod tests {
         let mut mem = dialog_memory();
         put_word(&mut mem, 0x5200, MAX_ITEMS);
         assert_eq!(windows(&mem), None);
+    }
+
+    #[test]
+    fn param_text_in_static_text() {
+        let mut mem = dialog_memory();
+        put_block(&mut mem, 0x120C, 0x5300, b"^0 quit ^1^4 ^");
+        // ^0 is set; ^1 to ^3 never were
+        put_long(&mut mem, 0x0AA0, 0x1214);
+        put_block(&mut mem, 0x1214, 0x5500, b"\x08LoopTest");
+        for n in 1..4 {
+            put_long(&mut mem, 0x0AA0 + 4 * n, 0);
+        }
+        let window = front(&mem).unwrap();
+        let items = window.dialog.unwrap().items;
+        assert_eq!(items[1].text.as_deref(), Some("LoopTest quit ^4 ^"));
+        // Edit text is not substituted
+        put_block(&mut mem, 0x1210, 0x5400, b"^0");
+        let items = front(&mem).unwrap().dialog.unwrap().items;
+        assert_eq!(items[2].text.as_deref(), Some("^0"));
+    }
+
+    #[test]
+    fn unreadable_param_text_is_left() {
+        let mut mem = dialog_memory();
+        put_block(&mut mem, 0x120C, 0x5300, b"^0 failed");
+        let items = front(&mem).unwrap().dialog.unwrap().items;
+        assert_eq!(items[1].text.as_deref(), Some("^0 failed"));
     }
 
     #[test]

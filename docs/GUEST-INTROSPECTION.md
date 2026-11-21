@@ -102,7 +102,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
-| `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails and says what the windows are. |
+| `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
 | `choose_menu` | A menu item by name, `apple` for the Apple menu. |
 | `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
 | `type_text`, `key` | Text on a US keyboard; a key with modifiers. |
@@ -332,7 +332,9 @@ that `state` reads:
   Quit Cmd-Q) and Edit;
 - Settings...: a modal dialog with an edit field "Name" and a check box "Shout" (the name is shown
   in capitals); OK keeps the changes, Cancel doesn't;
-- About: an alert.
+- About: an alert;
+- a Test menu to make it fail: "Illegal Instruction" (an `illegal` instruction) and "Hang" (a loop
+  that never asks for an event).
 
 It asks for events with `WaitNextEvent` and handles update events, so it reads as idle when it
 waits for input. Closing the window quits too.
@@ -369,8 +371,42 @@ What it showed about the loop:
 - What the program draws, here the large count, is only in a `screenshot`. LoopTest keeps its
   state in the title for that reason.
 
+Its Test menu showed what failures look like, and led to [Why a wait times out](#why-a-wait-times-out):
+- "Illegal Instruction": System 7.5 catches it, quits LoopTest and the Finder shows the alert "The
+  application “LoopTest” has unexpectedly quit, because an error of type 3 occurred." It is not a
+  bomb with a Restart button, and the Mac stays usable;
+- "Hang": the window stays as it was, which looks the same as a healthy program doing work.
+
 Not tried: dragging the window, Cmd-R and Cmd-comma, the Edit menu, the close box, desk
-accessories, and a crash or hang.
+accessories, and any error but the illegal instruction (a bus error, an address error, a system
+error that does show a bomb).
+
+## Why a wait times out
+
+A `wait_idle` that runs out of cycles used to say only that. It now says which case it is, from the
+application's requests for events (`EventWaits`) and which process is current, in
+`mcp/src/diagnosis.rs`:
+
+| The application | The message says |
+|---|---|
+| never asked for an event | it didn't start, or failed before its event loop |
+| asked, then stopped for more than 50M cycles (2 s of guest time), and another process is current | it is no longer running: it quit or crashed |
+| stopped asking and is still current | hung, or busy without asking (a program that polls the mouse is) |
+| is still asking, and has not stayed idle | each request finds an event or an update to handle |
+
+`state` then follows, with the windows. After a crash that is the Finder's alert, whose text now
+reads in full. The Dialog Manager draws `^0` to `^3` in static text from the strings `ParamText`
+set, kept in the low-memory globals `DAStrings` (`$AA0`); the reader does the same substitution, as
+the alert's text item held only "^0" before. A string it can't read stays as the placeholder.
+
+Checked live with LoopTest, over the MCP protocol: "Illegal Instruction" gave "LoopTest is no
+longer running: it last asked for an event 302318897 cycles ago and Finder is the current process,
+so it quit or crashed", and "Hang" gave "LoopTest has not asked for an event for 302184554 cycles:
+it is hung, or busy without asking". The "still asking" case is from the `Launcher` sample before
+its update events were fixed; it isn't covered live, only by the unit tests.
+
+This is said only when a wait times out. The loop doesn't stop on its own when the guest crashes:
+`run` goes on, and a crash between two calls is found at the next `wait_idle` or `state`.
 
 ## Test setup
 
@@ -438,8 +474,10 @@ rest is coverage that can grow as programs need it.
   20M after boot).
 
 **Failures and results**
-- No crash detection: a bomb alert or a bus error isn't recognised, and a crashed program looks
-  like a hang.
+- A crash is recognised only when a wait times out ([Why a wait times out](#why-a-wait-times-out)),
+  and only the illegal instruction has been tried. The loop doesn't stop when the guest crashes, a
+  hang can't be told from work done without asking, and a system error that shows a bomb isn't
+  recognised.
 - No exit status or program output. Files a program writes stay in the guest's disk cache until a
   shutdown, so they can only be read with `hcopy` after a clean one.
 - No debugger: registers, memory, breakpoints, trap history.
@@ -488,10 +526,10 @@ In rough order:
    a settle time.
 3. **More tools for the control surface.** Save and load state (the `savestates` feature), and the
    debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
-   (a bomb alert, or a bus error). `snow-drive` could become a thin command-line client of the
+   (a bomb alert, or a bus error), instead of the diagnosis at a timeout. `snow-drive` could become a thin command-line client of the
    crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
-   Next are ones that need what it doesn't: a document, a list, a TextEdit field, a crash. Then
+   Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): results out, output and exit status, no
    reboot.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
