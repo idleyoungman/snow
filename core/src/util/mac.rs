@@ -19,9 +19,11 @@ pub fn macroman_to_utf8(bytes: &[u8]) -> String {
         .collect()
 }
 
+mod events;
 mod menu;
 mod window;
 
+pub use events::{EventState, read_event_state};
 pub use menu::{Menu, MenuBar, MenuItem, SystemMenu, read_menu_bar};
 pub use window::{
     Control, ControlHilite, Dialog, DialogItem, DialogItemKind, Window, WindowKind, WindowList,
@@ -32,6 +34,8 @@ pub use window::{
 mod lowmem {
     use crate::bus::Address;
 
+    /// The Event Manager's event queue header
+    pub const EVENT_QUEUE: Address = 0x014A;
     /// Name of the current application (Str31)
     pub const CUR_AP_NAME: Address = 0x0910;
     /// Size of the scrap (long)

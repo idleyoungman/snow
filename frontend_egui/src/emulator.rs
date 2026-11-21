@@ -624,7 +624,9 @@ impl EmulatorState {
                     self.memory_search_result = Some(result);
                 }
                 EmulatorEvent::ScrapText(text) => self.scrap_text = Some(text),
-                EmulatorEvent::WindowList(_) | EmulatorEvent::MenuBar(_) => (),
+                EmulatorEvent::WindowList(_)
+                | EmulatorEvent::MenuBar(_)
+                | EmulatorEvent::EventWaits(_) => (),
                 EmulatorEvent::RecordedInput(i) => {
                     if let Err(e) = std::fs::write(
                         self.record_input_path.take().unwrap(),

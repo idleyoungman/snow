@@ -46,7 +46,7 @@ use crate::mac::serial_bridge::{SccBridge, SerialBridgeStatus};
 use crate::mac::{AbsoluteMouse, MacModel};
 use crate::renderer::AudioProvider;
 use crate::tickable::{Tickable, Ticks};
-use crate::types::Byte;
+use crate::types::{Byte, Word};
 
 use anyhow::{Result, bail};
 use log::*;
@@ -57,8 +57,12 @@ use crate::emulator::comm::{EmulatorSpeed, UserMessageType};
 use crate::mac::scsi::bus::ScsiBus;
 use comm::{
     Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver,
-    EmulatorStatus, GuestScreen, InputRecording, MemoryNotifierRange,
+    EmulatorStatus, EventWaits, GuestScreen, InputRecording, MemoryNotifierRange,
 };
+
+/// The traps that ask the Event Manager for an event: _WaitNextEvent and
+/// _GetNextEvent
+const EVENT_WAIT_TRAPS: [Word; 2] = [0xA860, 0xA970];
 
 /// Mouse emulation mode
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, strum::EnumIter)]
@@ -381,6 +385,8 @@ dispatch! {
         fn cpu_set_vm_pflush_workaround(&mut self, v: bool) -> () { set_vm_pflush_workaround(v) }
         fn cpu_set_pc(&mut self, pc: Address) -> Result<()> { set_pc(pc) }
         fn cpu_get_clr_breakpoint_hit(&mut self) -> bool { get_clr_breakpoint_hit() }
+        fn cpu_set_trap_watch(&mut self, traps: &[Word]) -> () { set_trap_watch(traps) }
+        fn cpu_take_trap_hit(&mut self) -> Option<Word> { take_trap_hit() }
         fn cpu_read_history(&mut self) -> Option<&[HistoryEntry]> { read_history() }
         fn cpu_read_systrap_history(&mut self) -> Option<&[SystrapHistoryEntry]> { read_systrap_history() }
         fn cpu_run_steps(&mut self, steps: u32) -> Result<(u32, bool)> { run_steps(steps) }
@@ -469,6 +475,8 @@ pub struct Emulator {
     last_update: Instant,
     /// The Apple IIe Card was in front at the last check
     iie_in_front: bool,
+    /// The guest's requests for events, while they are tracked
+    event_waits: Option<EventWaits>,
     model: MacModel,
     record_input: Option<InputRecording>,
     replay_input: VecDeque<(Ticks, EmulatorCommand)>,
@@ -637,6 +645,7 @@ impl Emulator {
             run: false,
             last_update: Instant::now(),
             iie_in_front: false,
+            event_waits: None,
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -757,6 +766,7 @@ impl Emulator {
             run: false,
             last_update: Instant::now(),
             iie_in_front: false,
+            event_waits: None,
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -1219,6 +1229,10 @@ impl Emulator {
         //    }
         //}
 
+        if let Some(trap) = self.config.cpu_take_trap_hit() {
+            self.event_wait(trap);
+        }
+
         if self.run && self.config.cpu_get_clr_breakpoint_hit() {
             if let Some(handler) = self.breakpoint_handler.as_mut() {
                 let dirty_data = self.config.cpu_inspect_dirty_data();
@@ -1233,6 +1247,26 @@ impl Emulator {
             self.status_update()?;
         }
         Ok(())
+    }
+
+    /// Notes a request for an event by the guest, which has just trapped to
+    /// the Event Manager
+    fn event_wait(&mut self, trap: Word) {
+        let Some(waits) = self.event_waits.as_mut() else {
+            return;
+        };
+        let config = &mut self.config;
+        let state = crate::util::mac::read_event_state(|addr| config.cpu_inspect_read(addr, false));
+        let now = config.cpu_cycles();
+        log::debug!("Event request ${trap:04X} at cycle {now}: {state:?}");
+        waits.count += 1;
+        waits.last_request = Some(now);
+        // What can't be read counts as something to handle
+        if state.as_ref().is_some_and(|s| s.is_idle()) {
+            waits.idle_since.get_or_insert(now);
+        } else {
+            waits.idle_since = None;
+        }
     }
 
     /// Gives the machine the sound output of the host, and each CD-ROM drive too, for audio CDs
@@ -1647,6 +1681,15 @@ impl Tickable for Emulator {
                             config.cpu_inspect_read(addr, false)
                         });
                         self.event_sender.send(EmulatorEvent::WindowList(windows))?;
+                    }
+                    EmulatorCommand::SetEventWaitTracking(enable) => {
+                        let traps: &[Word] = if enable { &EVENT_WAIT_TRAPS } else { &[] };
+                        self.config.cpu_set_trap_watch(traps);
+                        self.event_waits = enable.then(EventWaits::default);
+                    }
+                    EmulatorCommand::ReadEventWaits => {
+                        self.event_sender
+                            .send(EmulatorEvent::EventWaits(self.event_waits))?;
                     }
                     EmulatorCommand::ReadMenuBar => {
                         let config = &mut self.config;

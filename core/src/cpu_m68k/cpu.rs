@@ -550,6 +550,15 @@ where
     #[serde(skip)]
     systrap_history_enabled: bool,
 
+    /// A-line traps that end a run of steps when they execute, by
+    /// [`Self::trap_watch_key`]
+    #[serde(skip)]
+    trap_watch: Vec<Word>,
+
+    /// The watched trap that last executed, until taken
+    #[serde(skip)]
+    trap_hit: Option<Word>,
+
     /// PMMU address translation caches
     /// The index is either PMMU_ATC_URP or PMMU_ATC_SRP, depending on which root
     /// pointer is used in the translation.
@@ -701,6 +710,8 @@ where
             history_enabled: false,
             systrap_history: VecDeque::with_capacity(Self::HISTORY_SIZE),
             systrap_history_enabled: false,
+            trap_watch: vec![],
+            trap_hit: None,
             pmmu_atc: Default::default(),
             pmmu_atc_generation: atc_generation_default(),
             atc040: Default::default(),
@@ -804,6 +815,29 @@ where
         self.history_enabled = val;
         self.history.clear();
         self.history_current = Default::default();
+    }
+
+    /// A trap word without the auto-pop bit of a Toolbox trap, which doesn't
+    /// change the routine it calls
+    const fn trap_watch_key(trap: Word) -> Word {
+        if trap & 0x0800 != 0 {
+            trap & !0x0400
+        } else {
+            trap
+        }
+    }
+
+    /// Sets the A-line traps that end [`Self::run_steps`] when they execute,
+    /// for [`Self::take_trap_hit`]: the trap's exception has been taken, and
+    /// its dispatcher hasn't run yet.
+    pub fn set_trap_watch(&mut self, traps: &[Word]) {
+        self.trap_watch = traps.iter().map(|&t| Self::trap_watch_key(t)).collect();
+        self.trap_hit = None;
+    }
+
+    /// The watched trap that executed since the last call, if any
+    pub fn take_trap_hit(&mut self) -> Option<Word> {
+        self.trap_hit.take()
     }
 
     /// Configures system trap history
@@ -991,7 +1025,11 @@ where
         for done in 1..=steps {
             self.step()?;
             let reset = self.bus.take_reset_request();
-            if reset || self.breakpoint_hit.peek() || self.bus.localtalk_poll_needed() {
+            if reset
+                || self.breakpoint_hit.peek()
+                || self.trap_hit.is_some()
+                || self.bus.localtalk_poll_needed()
+            {
                 return Ok((done, reset));
             }
         }
@@ -2180,6 +2218,10 @@ where
                         instr.data, self.regs.pc
                     );
                     self.breakpoint_hit.set();
+                }
+
+                if self.trap_watch.contains(&Self::trap_watch_key(instr.data)) {
+                    self.trap_hit = Some(instr.data);
                 }
 
                 if self.systrap_history_enabled {

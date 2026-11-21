@@ -198,7 +198,7 @@ mod graf_port {
 
 /// Field offsets of a WindowRecord, and of a CWindowRecord, which has the
 /// same layout. Its GrafPort takes the first 108 bytes.
-mod window_record {
+pub(super) mod window_record {
     use crate::bus::Address;
 
     pub const WINDOW_KIND: Address = 0x6C;
@@ -207,6 +207,7 @@ mod window_record {
     pub const GO_AWAY_FLAG: Address = 0x70;
     pub const STRUC_RGN: Address = 0x72;
     pub const CONT_RGN: Address = 0x76;
+    pub const UPDATE_RGN: Address = 0x7A;
     pub const TITLE_HANDLE: Address = 0x86;
     pub const CONTROL_LIST: Address = 0x8C;
     pub const NEXT_WINDOW: Address = 0x90;

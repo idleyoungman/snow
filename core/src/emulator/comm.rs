@@ -134,6 +134,12 @@ pub enum EmulatorCommand {
     SetPeripheralDebug(bool),
     SccReceiveData(SccCh, Vec<u8>),
     SetSystrapHistory(bool),
+    /// Starts or stops tracking the guest's requests for events, for
+    /// [`EmulatorCommand::ReadEventWaits`]
+    SetEventWaitTracking(bool),
+    /// Reads what the guest found when it asked for events: answered by
+    /// [`EmulatorEvent::EventWaits`]
+    ReadEventWaits,
     SetSharedDir(Option<PathBuf>),
     /// Gives the folder for the pages of every printer whose Config names none
     SetDefaultPrintDir(PathBuf),
@@ -240,6 +246,8 @@ pub enum EmulatorEvent {
     /// The current application's menus, left to right, if the menu list can
     /// be read
     MenuBar(Option<crate::util::mac::MenuBar>),
+    /// What the guest found when it asked for events, if they are tracked
+    EventWaits(Option<EventWaits>),
     RecordedInput(InputRecording),
     InstructionHistory(Vec<HistoryEntry>),
     PeripheralDebug(DebuggableProperties),
@@ -268,4 +276,84 @@ pub struct GuestScreen {
     pub main: bool,
     /// The guest uses it: until then, the pointer can't go there
     pub active: bool,
+}
+
+/// The guest's requests for events (_WaitNextEvent and _GetNextEvent), and
+/// whether they found anything to handle: see [`crate::util::mac::EventState`].
+///
+/// An application asks for an event once it has handled the last one, and
+/// under cooperative multitasking, other processes only run when the frontmost
+/// one asks. Requests that keep finding nothing mean that the guest waits for
+/// input: what the last input caused is done. While the guest makes no request
+/// at all, it is busy, as while an application starts up: see
+/// [`Self::is_idle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventWaits {
+    /// Requests since tracking started
+    pub count: u64,
+    /// The cycle of the first of the requests, up to now, that found nothing
+    /// to handle. None if the last request found something, or if there was
+    /// none yet.
+    pub idle_since: Option<crate::tickable::Ticks>,
+    /// The cycle of the last request
+    pub last_request: Option<crate::tickable::Ticks>,
+}
+
+impl EventWaits {
+    /// Whether, at cycle `now`, the guest has been waiting for input for at
+    /// least `settle` cycles since cycle `since` (such as that of the last
+    /// input), with a request in the last `settle` cycles.
+    ///
+    /// `settle` must be longer than the time input takes to reach the event
+    /// queue, and than the time between two requests of an application
+    /// waiting for input.
+    pub fn is_idle(
+        &self,
+        now: crate::tickable::Ticks,
+        since: crate::tickable::Ticks,
+        settle: crate::tickable::Ticks,
+    ) -> bool {
+        match (self.idle_since, self.last_request) {
+            (Some(idle_since), Some(last)) => {
+                now.saturating_sub(idle_since.max(since)) >= settle
+                    && now.saturating_sub(last) <= settle
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod event_waits_tests {
+    use super::EventWaits;
+
+    const fn waits(idle_since: Option<u64>, last_request: Option<u64>) -> EventWaits {
+        EventWaits {
+            count: 1,
+            idle_since,
+            last_request,
+        }
+    }
+
+    #[test]
+    fn idle_for_long_enough() {
+        assert!(waits(Some(100), Some(250)).is_idle(300, 0, 200));
+        assert!(!waits(Some(100), Some(250)).is_idle(299, 0, 200));
+    }
+
+    #[test]
+    fn counts_from_the_input() {
+        assert!(!waits(Some(100), Some(450)).is_idle(500, 400, 200));
+        assert!(waits(Some(100), Some(550)).is_idle(600, 400, 200));
+    }
+
+    #[test]
+    fn busy_without_recent_requests() {
+        assert!(!waits(Some(100), Some(150)).is_idle(500, 0, 200));
+    }
+
+    #[test]
+    fn busy_after_a_request_with_something_to_handle() {
+        assert!(!waits(None, Some(450)).is_idle(500, 0, 200));
+    }
 }
