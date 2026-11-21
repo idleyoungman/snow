@@ -404,7 +404,11 @@ impl Driver {
     fn walk_to_item(&mut self, title: &str, number: i16, open: Rect) -> Result<()> {
         let x = ((i32::from(open.left) + i32::from(open.right)) / 2) as u16;
         let mut y = open.top + 1;
+        let start = self.cycles();
         loop {
+            if self.cycles() - start > 500_000_000 {
+                return Err(Timeout(format!("item {number} of {title} not reached")).into());
+            }
             self.input(EmulatorCommand::MouseUpdateAbsolute { x, y: y as u16 })?;
             self.run(1_000_000)?;
             let Ok(bar) = self.menu_bar(None, 10_000_000) else {

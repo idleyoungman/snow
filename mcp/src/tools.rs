@@ -326,7 +326,10 @@ fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "choose_menu",
             description: "Chooses a menu item with the mouse, by name: menu \"apple\" for the Apple menu, \
-                or a title such as \"File\"; the item is its text, such as \"Shut Down\". Follow it with wait_idle.".into(),
+                or a title such as \"File\"; the item is its text, such as \"Shut Down\". \
+                The menus are those of the process that is running, which is the frontmost one unless a \
+                background process happens to be running: check state if a menu isn't found. \
+                Follow it with wait_idle.".into(),
             schema: object(
                 &json!({
                     "menu": {"type": "string"},

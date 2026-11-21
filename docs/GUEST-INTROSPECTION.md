@@ -121,11 +121,25 @@ Design points:
 - Output is shaped for a model, not a debugger: only what says something, plain menu items as
   strings.
 
-Checked live on System 7.5 over real MCP framing (a scripted client): `initialize`, `tools/list`,
-`boot`, `wait_idle`, the Apple menu's About This Macintosh and Calculator by name, `state` of the
-Finder while Calculator was in front, a read for an application that never asks (times out) followed
-by a read that is not answered with it, `type_text` (`2+3*4=` shows 20: the classic Calculator
-evaluates as it goes), a screenshot, and a clean shutdown.
+Checked live on System 7.5, with a scripted client speaking real MCP framing (not Claude Code
+itself):
+- `initialize`, `tools/list`, `boot`, `wait_idle`;
+- the Apple menu's About This Macintosh and Calculator, and Special/Shut Down, chosen by name;
+- `state` of the Finder while Calculator was in front;
+- `type_text`: `2+3*4=` shows 20, as the classic Calculator evaluates as it goes;
+- `click` with `double` on the Trash icon opens its window;
+- `screenshot` returns a PNG;
+- **stale reads:** with Calculator in front, a read for the Finder with a 1M-cycle budget times out
+  (the Finder asks rarely), and a later read for an application that never asks must time out too.
+  With the `CancelPendingReads` send removed, that later read returned the Finder's late answer;
+  with it, it times out;
+- **clean shutdown:** after Special/Shut Down and 1.5G cycles, `boot` of the same disk in the same
+  session (which also replaces the running Mac) comes up with the Finder idle, no "shut down
+  improperly" alert, and the Trash window still open from before.
+
+Not checked: `click_item` and `key` against a live Mac (only their lookup and key-table tests),
+and any machine but the Quadra 700. The emulator runs about 50M cycles a second here, so a call at
+the 5G limit takes about a minute and a half of wall time.
 
 ## Test setup
 
