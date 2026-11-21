@@ -50,6 +50,11 @@ mod lowmem {
     pub const GRAY_RGN: Address = 0x09EE;
     /// Handle to the menu list
     pub const MENU_LIST: Address = 0x0A1C;
+    /// The menu and item the mouse was last on while a menu was pulled down
+    /// (two words)
+    pub const MENU_DISABLE: Address = 0x0B54;
+    /// Handle to the menu bar definition's state: the menus pulled down
+    pub const MB_SAVE_LOC: Address = 0x0B5C;
     /// Height of the menu bar (word)
     pub const MBAR_HEIGHT: Address = 0x0BAA;
     /// Current address mode (byte): zero for 24-bit
@@ -228,7 +233,7 @@ pub fn read_scrap_text(read: impl FnMut(Address) -> Option<u8>) -> Option<String
 }
 
 /// A QuickDraw rectangle
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
     pub top: i16,
     pub left: i16,

@@ -16,6 +16,9 @@ pub struct Menu {
     pub title_bounds: Rect,
     /// When the menu is disabled, all its items are, whatever their own flags
     pub enabled: bool,
+    /// The bounds of the menu's items while it is pulled down, in global
+    /// coordinates: the frame and shadow are outside
+    pub open: Option<Rect>,
     pub items: Vec<MenuItem>,
 }
 
@@ -38,6 +41,13 @@ pub struct MenuItem {
     /// QuickDraw's style bits: bold, italic, underline, outline, shadow,
     /// condense, extend
     pub style: u8,
+    /// While the menu is pulled down, the bounds of the item, in global
+    /// coordinates. Known for the item under the mouse, and for every item of
+    /// a menu whose items are all as high, as in a menu of text items drawn by
+    /// the standard menu definition.
+    pub bounds: Option<Rect>,
+    /// Under the mouse, while the menu is pulled down
+    pub highlighted: bool,
 }
 
 impl Menu {
@@ -79,6 +89,13 @@ pub struct MenuBar {
     pub menus: Vec<Menu>,
 }
 
+impl MenuBar {
+    /// Whether a menu is pulled down, as while the user chooses from it
+    pub fn is_open(&self) -> bool {
+        self.menus.iter().any(|m| m.open.is_some())
+    }
+}
+
 /// Field offsets of the menu list: a header, then an entry for each menu of
 /// the menu bar, then the hierarchical and pop-up menus (not read)
 mod menu_list {
@@ -99,6 +116,9 @@ mod menu_list {
 /// Field offsets of a MenuInfo record
 mod menu_info {
     pub const MENU_ID: usize = 0x00;
+    /// The height of the menu's items, computed by its menu definition when
+    /// the menu is pulled down
+    pub const MENU_HEIGHT: usize = 0x04;
     pub const ENABLE_FLAGS: usize = 0x0A;
     /// The title (a Pascal string), then the items, then a zero byte
     pub const MENU_DATA: usize = 0x0E;
@@ -117,6 +137,38 @@ mod menu_info {
     pub const HELP_MENU_ID: i16 = -16490;
     /// kApplicationMenuID
     pub const APPLICATION_MENU_ID: i16 = -16489;
+}
+
+/// Field offsets of the menu bar definition's state: a header, then an
+/// entry for each menu pulled down, as many as `lastMBSave` says
+mod mb_save {
+    use crate::bus::Address;
+
+    /// Offset of the last entry, 0 when no menu is pulled down
+    pub const LAST_MB_SAVE: Address = 0x00;
+    /// The bounds of the item under the mouse
+    pub const MB_ITEM_RECT: Address = 0x06;
+    /// The size of the header and of each entry
+    pub const ENTRY_LEN: Address = 28;
+    /// The bounds of the menu's items, of an entry
+    pub const MB_RECT_SAVE: Address = 0x00;
+    /// The offset of the menu's entry in the menu list, of an entry
+    pub const MB_ML_OFFSET: Address = 0x0E;
+    /// The top of the menu's first item, above the menu when it is scrolled,
+    /// of an entry
+    pub const MB_TOP_SCROLL: Address = 0x14;
+    /// More menus pulled down than a menu bar could have, a submenu of a
+    /// submenu of...
+    pub const MAX_ENTRIES: Address = 16;
+}
+
+/// A menu pulled down, as the menu bar definition saved it
+struct OpenMenu {
+    /// The offset of the menu's entry in the menu list
+    list_offset: Address,
+    bounds: Rect,
+    /// The top of the first item
+    top: i16,
 }
 
 /// More menus than a menu bar could have: a longer list is taken for a
@@ -180,11 +232,85 @@ pub fn read_menu_bar(read: impl FnMut(Address) -> Option<u8>) -> Option<MenuBar>
         let info = guest.handle_bytes(handle, MAX_MENU_INFO)?;
         menus.push(parse_menu(handle, &info, title_bounds)?);
     }
+
+    let (open, item_rect) = read_open_menus(&mut guest)?;
+    // The menu and item under the mouse
+    let under_mouse = (
+        guest.i16(lowmem::MENU_DISABLE)?,
+        guest.i16(lowmem::MENU_DISABLE.wrapping_add(2))?,
+    );
+    let deepest = open.last().map(|o| o.list_offset);
+    for open in &open {
+        // Menus pulled down out of the hierarchical part of the list aren't
+        // read
+        if open.list_offset < FIRST_ENTRY || open.list_offset % ENTRY_LEN != 0 {
+            continue;
+        }
+        let index = (open.list_offset - FIRST_ENTRY) / ENTRY_LEN;
+        let Some(menu) = menus.get_mut(index as usize) else {
+            continue;
+        };
+        let info = guest.deref(menu.handle)?;
+        let height = guest.i16(info.wrapping_add(menu_info::MENU_HEIGHT as Address))?;
+        let count = menu.items.len() as i16;
+        let uniform = count > 0
+            && height > 0
+            && height % count == 0
+            && menu.items.iter().all(|i| i.icon == 0);
+        menu.open = Some(open.bounds);
+        for item in &mut menu.items {
+            item.highlighted = (menu.id, item.number) == under_mouse;
+            item.bounds = if uniform {
+                let item_height = height / count;
+                let top = open.top + (item.number - 1) * item_height;
+                Some(Rect {
+                    top,
+                    left: open.bounds.left,
+                    bottom: top + item_height,
+                    right: open.bounds.right,
+                })
+            } else if item.highlighted && deepest == Some(open.list_offset) {
+                Some(item_rect)
+            } else {
+                None
+            };
+        }
+    }
+
     Some(MenuBar {
         application,
         height,
         menus,
     })
+}
+
+/// The menus pulled down, outermost first, and the bounds of the item under
+/// the mouse
+fn read_open_menus<F: FnMut(Address) -> Option<u8>>(
+    guest: &mut Guest<F>,
+) -> Option<(Vec<OpenMenu>, Rect)> {
+    use mb_save::*;
+
+    let handle = guest.ptr(lowmem::MB_SAVE_LOC)?;
+    // Before the menu bar is first drawn
+    let Some(save) = guest.deref(handle) else {
+        return Some((vec![], Rect::default()));
+    };
+    let last = Address::from(guest.u16(save.wrapping_add(LAST_MB_SAVE))?);
+    if last % ENTRY_LEN != 0 || last / ENTRY_LEN > MAX_ENTRIES {
+        return None;
+    }
+    let item_rect = guest.rect(save.wrapping_add(MB_ITEM_RECT))?;
+    let mut open = Vec::new();
+    for offset in (ENTRY_LEN..=last).step_by(ENTRY_LEN as usize) {
+        let entry = save.wrapping_add(offset);
+        open.push(OpenMenu {
+            list_offset: Address::from(guest.u16(entry.wrapping_add(MB_ML_OFFSET))?),
+            bounds: guest.rect(entry.wrapping_add(MB_RECT_SAVE))?,
+            top: guest.i16(entry.wrapping_add(MB_TOP_SCROLL))?,
+        });
+    }
+    Some((open, item_rect))
 }
 
 fn parse_menu(handle: Address, info: &[u8], title_bounds: Rect) -> Option<Menu> {
@@ -215,6 +341,8 @@ fn parse_menu(handle: Address, info: &[u8], title_bounds: Rect) -> Option<Menu> 
             submenu: submenu.then_some(mark),
             icon,
             style,
+            bounds: None,
+            highlighted: false,
         });
         pos = end + ITEM_ATTRIBUTES;
     }
@@ -224,6 +352,7 @@ fn parse_menu(handle: Address, info: &[u8], title_bounds: Rect) -> Option<Menu> 
         title: (!icon_title).then_some(title),
         title_bounds,
         enabled: flags & 1 != 0,
+        open: None,
         items,
     })
 }
@@ -302,8 +431,11 @@ mod tests {
         put(&mut mem, 0x0910, b"\x06Finder");
         put(&mut mem, 0x0BAA, &20_i16.to_be_bytes());
         put(&mut mem, 0x0A1C, &0x1000_u32.to_be_bytes());
-        // No desktop region
+        // No desktop region, no menu bar definition state yet, and no menu
+        // pulled down so far
         put(&mut mem, 0x09EE, &[0; 4]);
+        put(&mut mem, 0x0B5C, &[0; 4]);
+        put(&mut mem, 0x0B54, &[0xFF; 4]);
 
         let mut list = Vec::new();
         list.extend_from_slice(&12_u16.to_be_bytes());
@@ -360,6 +492,8 @@ mod tests {
             submenu: None,
             icon: 0,
             style: 0,
+            bounds: None,
+            highlighted: false,
         }
     }
 
@@ -377,6 +511,7 @@ mod tests {
                     title: Some("\u{F8FF}".to_string()),
                     title_bounds: title(10, 40),
                     enabled: true,
+                    open: None,
                     items: vec![item(1, "About This Macintosh…", true), item(2, "-", false),],
                 },
                 Menu {
@@ -385,6 +520,7 @@ mod tests {
                     title: Some("File".to_string()),
                     title_bounds: title(40, 80),
                     enabled: true,
+                    open: None,
                     items: vec![
                         MenuItem {
                             key_equivalent: Some('N'),
@@ -466,6 +602,109 @@ mod tests {
         assert_eq!(bar.menus[2].system_menu(), Some(SystemMenu::Help));
         assert_eq!(bar.menus[3].system_menu(), Some(SystemMenu::Application));
         assert!(bar.menus[3].items[0].is_separator());
+    }
+
+    /// The File menu of [`memory`] pulled down, 64 pixels high, with the
+    /// mouse on Print
+    fn open_memory() -> Memory {
+        let mut mem = memory();
+        put(&mut mem, 0x4004, &64_i16.to_be_bytes());
+        put(&mut mem, 0x0B54, &[0, 129, 0, 3]);
+        let mut save = vec![0; 56];
+        save[0..2].copy_from_slice(&28_u16.to_be_bytes());
+        for (i, v) in [52_i16, 40, 68, 150].iter().enumerate() {
+            save[6 + 2 * i..8 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        for (i, v) in [20_i16, 40, 84, 150].iter().enumerate() {
+            save[28 + 2 * i..30 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        save[42..44].copy_from_slice(&12_u16.to_be_bytes());
+        save[48..50].copy_from_slice(&20_i16.to_be_bytes());
+        // mbBotScroll, then a reserved long that isn't the top
+        save[50..52].copy_from_slice(&84_i16.to_be_bytes());
+        save[52..56].copy_from_slice(&[0xAA; 4]);
+        put(&mut mem, 0x0B5C, &0x1020_u32.to_be_bytes());
+        put_block(&mut mem, 0x1020, 0x8000, &save);
+        mem
+    }
+
+    const fn rect(top: i16, left: i16, bottom: i16, right: i16) -> Rect {
+        Rect {
+            top,
+            left,
+            bottom,
+            right,
+        }
+    }
+
+    #[test]
+    fn closed() {
+        let bar = menu_bar(&memory()).unwrap();
+        assert!(!bar.is_open());
+        assert!(
+            bar.menus[1]
+                .items
+                .iter()
+                .all(|i| i.bounds.is_none() && !i.highlighted)
+        );
+    }
+
+    #[test]
+    fn open_menu_items() {
+        let bar = menu_bar(&open_memory()).unwrap();
+        assert!(bar.is_open());
+        assert_eq!(bar.menus[0].open, None);
+        let file = &bar.menus[1];
+        assert_eq!(file.open, Some(rect(20, 40, 84, 150)));
+        let bounds: Vec<_> = file.items.iter().map(|i| i.bounds).collect();
+        assert_eq!(
+            bounds,
+            vec![
+                Some(rect(20, 40, 36, 150)),
+                Some(rect(36, 40, 52, 150)),
+                Some(rect(52, 40, 68, 150)),
+                Some(rect(68, 40, 84, 150)),
+            ]
+        );
+        let highlighted: Vec<_> = file.items.iter().map(|i| i.highlighted).collect();
+        assert_eq!(highlighted, vec![false, false, true, false]);
+    }
+
+    #[test]
+    fn scrolled_menu() {
+        let mut mem = open_memory();
+        put(&mut mem, 0x8000 + 48, &4_i16.to_be_bytes());
+        let file = &menu_bar(&mem).unwrap().menus[1];
+        assert_eq!(file.items[0].bounds, Some(rect(4, 40, 20, 150)));
+    }
+
+    #[test]
+    fn items_of_other_heights() {
+        let mut mem = open_memory();
+        // An icon on New Folder
+        let pos = 0x4000 + 14 + 5 + 11;
+        put(&mut mem, pos, &[1]);
+        let file = &menu_bar(&mem).unwrap().menus[1];
+        let bounds: Vec<_> = file.items.iter().map(|i| i.bounds).collect();
+        // Only the item under the mouse has bounds, saved by the menu bar
+        // definition
+        assert_eq!(bounds, vec![None, None, Some(rect(52, 40, 68, 150)), None]);
+    }
+
+    #[test]
+    fn submenu_pulled_down() {
+        let mut mem = open_memory();
+        // The menu pulled down is past the menu bar's: a submenu
+        put(&mut mem, 0x8000 + 42, &30_u16.to_be_bytes());
+        let bar = menu_bar(&mem).unwrap();
+        assert!(!bar.is_open());
+    }
+
+    #[test]
+    fn misaligned_save_state() {
+        let mut mem = open_memory();
+        put(&mut mem, 0x8000, &27_u16.to_be_bytes());
+        assert_eq!(menu_bar(&mem), None);
     }
 
     #[test]

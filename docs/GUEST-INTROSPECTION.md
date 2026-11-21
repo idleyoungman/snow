@@ -41,7 +41,7 @@ All of this has been checked on a live System 7.5 boot, against screenshots:
 - About This Macintosh appearing after it was chosen from the Apple menu;
 - a clean shutdown driven entirely by scripted input.
 
-### Uncommitted: menu-open signal and menu item positions
+### Menu-open signal and menu item positions
 
 In `core/src/util/mac.rs` and `core/src/util/mac/menu.rs`, the menu bar now also reports:
 
@@ -76,11 +76,6 @@ in bytes:
   - `mbTopScroll` at 20;
   - `mbBotScroll` at 22;
   - a reserved long at 24.
-
-**Known bug, not yet fixed:** `mb_save::MB_TOP_SCROLL` is `0x18` in the code. It should be
-`0x14`; `0x18` is the reserved long. The unit tests use the same wrong offset, so they pass. Live,
-computed item rows start at y=0 instead of the menu's top. The fix: set it to `0x14`, and in the
-tests write the top at entry byte 20 (`save[48..50]` and `0x8000 + 48`), not 24.
 
 ## Test setup
 
@@ -124,7 +119,7 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
 
 In rough order:
 
-1. **Fix `MB_TOP_SCROLL` and commit the menu-open work.** Then re-run the live check:
+1. **Re-run the live check of the menu-open work** (`MB_TOP_SCROLL` is now fixed at `0x14`):
    `menu:View/by Name`, `menu:apple/About This Macintosh…`, `menu:Special/Shut Down`, all chosen
    by name without coordinates.
 2. **Make idle and reads specific to a process.** Track event requests per application name, so
