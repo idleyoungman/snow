@@ -1,0 +1,153 @@
+# Driving the guest without the screen
+
+Working notes on letting a program, such as an AI agent or a test script, drive a classic Mac
+in Snow. The aim is to develop and test 68k Mac applications built with
+[Retro68](https://github.com/autc04/Retro68) without reading pixels.
+
+## The goal
+
+An agent writes a classic Mac application, builds it with Retro68, runs it in Snow, and checks
+that it works. That takes two loops:
+
+1. **Deploy:** build on the host, get the binary into the guest, and launch it.
+2. **Observe and act:** see what the application shows, click and type, wait for it to react,
+   and investigate when it crashes.
+
+Screenshots and OCR make the second loop slow, imprecise and expensive. Snow can see all of the
+guest's memory and every trap it calls. So it can read the Toolbox's own data structures (windows,
+controls, dialog items, menus, the event queue) and give the host the guest's UI as structured
+data. It needs no code in the guest. This is the job Apple's Virtual User did from inside the
+Mac, done here from outside it.
+
+The target is System 7 on a 68040 (a Quadra 700 with System 7.5 has been the test machine). Most of
+it applies to System 6 too.
+
+## Done so far
+
+Everything reads guest memory through `snow_core::util::mac`. Each reader takes a byte-read closure,
+so it can be tested on hand-built memory. A reader returns `None` when what it reads doesn't hold
+together, for example a cycle, an odd pointer, or more entries than an application could have.
+That also happens when it catches the Toolbox mid-change, so callers should retry.
+
+| Commit | What |
+|---|---|
+| `4dd74289` | **Window list.** `EmulatorCommand::ReadWindowList` returns `EmulatorEvent::WindowList`: the current application's windows front to back, with title, kind, visibility, global structure and content bounds, and `refCon`. Each window lists its **controls** (title, global bounds, value, min, max, highlight state). Each dialog lists its **items** (kind, enabled, global bounds, current text of text items, the control of control items, default item, edit field). Colour ports and 24/32-bit addressing are handled. `mac-tests-runner` logs the list with `RUNNER_WINDOWS=1`. |
+| `e68069ad` | **Menu bar.** `ReadMenuBar` returns `EmulatorEvent::MenuBar`: the current application's menus left to right, with ID, title, title bounds in the menu bar, and items (text, enabled, key equivalent, mark, submenu, icon, style). System 7's Help and Application menus are recognised: their titles are icons, and they sit at the right edge. `RUNNER_MENUS=1` logs it. |
+| `c5bf803c` | **Idle signal.** `SetEventWaitTracking(true)` makes the CPU stop its step batch when `_WaitNextEvent` or `_GetNextEvent` executes (a generic A-line trap watch, `CpuM68k::set_trap_watch`). The emulator then reads whether the guest has anything to handle: queued events, or visible windows with an update region. `ReadEventWaits` returns the count of these requests, the cycle since which they have found nothing to do, and the cycle of the last one. `EventWaits::is_idle(now, since, settle)` says whether the guest has waited for input long enough after the last input. This replaces fixed waits after a click or key. |
+
+All of this has been checked on a live System 7.5 boot, against screenshots:
+- the "shut down improperly" alert's items, text and bounds;
+- the Finder's full menu bar;
+- About This Macintosh appearing after it was chosen from the Apple menu;
+- a clean shutdown driven entirely by scripted input.
+
+### Uncommitted: menu-open signal and menu item positions
+
+In `core/src/util/mac.rs` and `core/src/util/mac/menu.rs`, the menu bar now also reports:
+
+- **`Menu::open`:** the bounds of a pulled-down menu's items, from the menu bar definition's save
+  area (`MBSaveLoc`, `$B5C`). `MenuBar::is_open()` is the "a menu is pulled down" signal. On
+  System 7.5, `TheMenu` (`$A26`) stays 0 while a menu is pulled down, so it can't be used for this.
+- **`MenuItem::highlighted`:** the item under the mouse, from `MenuDisable` (`$B54`).
+- **`MenuItem::bounds`:**
+  - For the highlighted item, the menu bar definition's `mbItemRect`.
+  - For every item of a menu whose items are all the same height (no icons, and `menuHeight`
+    divides evenly), computed rows starting at the menu's top item (`mbTopScroll`).
+
+  System 7.5's Apple menu has rows of different heights. Its icon items start with two NUL bytes
+  and are 18 px tall, against 16 px for the rest. So only its highlighted item has bounds, and a
+  driver finds an item by walking down the menu.
+
+The `MBSaveLoc` layout was worked out from memory dumps with Special held open. Here it is, offsets
+in bytes:
+- **Header, 28 bytes:**
+  - `lastMBSave` at 0, the offset of the last entry (0 when no menu is pulled down);
+  - `mbCustomStorage` at 2;
+  - `mbItemRect` at 6;
+  - menu delay and drag at 14;
+  - `mbUglyScroll` at 16;
+  - `mbIconState` at 18.
+- **One 28-byte entry per pulled-down menu**, from offset 28:
+  - `mbRectSave` at 0;
+  - `mbBitsSave` at 8;
+  - `mbMenuDir` at 12;
+  - `mbMLOffset` at 14, the menu's offset in the menu list;
+  - `mbMLHandle` at 16;
+  - `mbTopScroll` at 20;
+  - `mbBotScroll` at 22;
+  - a reserved long at 24.
+
+**Known bug, not yet fixed:** `mb_save::MB_TOP_SCROLL` is `0x18` in the code. It should be
+`0x14`; `0x18` is the reserved long. The unit tests use the same wrong offset, so they pass. Live,
+computed item rows start at y=0 instead of the menu's top. The fix: set it to `0x14`, and in the
+tests write the top at entry byte 20 (`save[48..50]` and `0x8000 + 48`), not 24.
+
+## Test setup
+
+The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 MB, System 7.5). Its
+`README.md` covers the layout. The main pieces:
+
+- **`base/`:** read-only images, never booted. The boot disk was shut down cleanly, so it starts
+  without the "not shut down properly" alert.
+- **`new-run.sh <label>`:** makes a new, uniquely named run folder with fresh copies of the
+  base disk and PRAM. It never deletes or overwrites anything.
+- **`boot-headless.sh`:** boots a fresh copy with `mac-tests-runner` and logs the window list.
+- **`tools/snow-drive`:** a scripted-input driver on `snow_core`. Its steps:
+  - `until-idle:<settle>`
+  - `until-dialog` / `until-no-dialog`
+  - `key:<scancode>`
+  - `move:<x>,<y>`, `down`, `up`
+  - `menu:<title>/<item>`, which chooses a menu item by name
+  - `windows`, `menus`
+  - `shot:<png>`, `dump:<file>,<addr>,<len>`
+
+## What we've learned
+
+- **The low-memory globals belong to one process at a time.** Under System 7 they hold whichever
+  process is running when they're read. During boot, `CurApName` holds garbage until the first
+  application sets it, so the readers report no application until then.
+- **Applications do work between event requests.** The Finder starts its first request before
+  it has any windows. It then does its startup work in chunks between requests, up to 10M cycles
+  apart. So "requests find nothing to do" is only trustworthy with a recent request and a settle
+  time longer than the application's longest gap. 2M cycles is enough after a click or key, and
+  20M after boot.
+- **Launches break the cooperative-multitasking assumption.** While Calculator was launching, the
+  Finder kept making idle requests in the background, so `until-idle` returned before Calculator
+  was up. Reads of windows and menus likewise see whichever process is current.
+- **An alert drawn before the Finder never reads as idle.** The "not shut down properly" alert never
+  produced an idle request. Not yet investigated; a guess is that its window keeps a pending
+  update region.
+- **While a menu is pulled down, the Menu Manager changes menus, especially the Apple menu.** An
+  occasional read returns `None` then, so drivers retry.
+
+## What's next
+
+In rough order:
+
+1. **Fix `MB_TOP_SCROLL` and commit the menu-open work.** Then re-run the live check:
+   `menu:View/by Name`, `menu:apple/About This Macintosh…`, `menu:Special/Shut Down`, all chosen
+   by name without coordinates.
+2. **Make idle and reads specific to a process.** Track event requests per application name, so
+   a driver can wait until a given application is idle, its own Retro68 app for instance. Let
+   `ReadWindowList`/`ReadMenuBar` take an application and answer at that application's next event
+   request, so the globals read are that process's. Another option is to find the Process
+   Manager's frontmost process.
+3. **Find why the boot-time alert never reads as idle.** It may be update regions an application
+   never handles, or system alerts drawn outside any process.
+4. **Measure work between requests.** Counting the cycles from a request's return to the next
+   request would tell an idle application from one doing work between requests, without tuning
+   a settle time.
+5. **Agent-facing control surface.** A long-running headless host, likely an MCP server, built on
+   `snow_core`, that keeps the emulator paused between commands. It would offer: boot,
+   window/menu/dialog state, choose a menu item, click a dialog item or control, type, wait until
+   idle, save and load state, screenshot as a fallback, plus the debugger (registers, memory,
+   breakpoints, trap history). `snow-drive` is the prototype.
+6. **Deploy loop.** Options:
+   - Retro68's `LaunchAPPL` over Snow's serial bridge, with `LaunchAPPLServer` in the guest;
+   - a Snow backend for `LaunchAPPL`, modelled on its Mini vMac one;
+   - serving the build folder over Snow's AppleTalk/AFP server;
+   - hot-swapping the floppy image Retro68 builds.
+7. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
+   dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
+   window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
+   content no Toolbox structure describes.
