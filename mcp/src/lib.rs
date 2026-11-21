@@ -1,5 +1,6 @@
 //! An MCP server that drives a classic Mac in Snow: see [`tools`].
 
+pub mod condition;
 pub mod deploy;
 pub mod diagnosis;
 pub mod driver;

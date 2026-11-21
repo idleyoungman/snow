@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use crate::condition::Condition;
 use crate::deploy::{self, Hfsutils, STARTUP_ITEMS};
 use crate::driver::{BootConfig, Driver, Timeout, check_not_base};
 use crate::keys;
@@ -19,6 +20,9 @@ const MAX_CYCLES: u64 = 5_000_000_000;
 
 /// The cycles a wait for an application's next event request takes by default
 const REQUEST_BUDGET: u64 = 200_000_000;
+
+/// The fewest cycles between two looks of `wait_for`
+const MIN_POLL: u64 = 100_000;
 
 /// The bytes `read_file` returns by default, and at most
 const DEFAULT_READ_BYTES: u64 = 64 * 1024;
@@ -43,6 +47,7 @@ impl Server {
             "deploy" => self.deploy(args),
             "state" => self.state(args),
             "read_file" => self.read_file(args),
+            "wait_for" => self.wait_for(args),
             "wait_idle" => self.wait_idle(args),
             "choose_menu" => {
                 let (menu, item) = (str_arg(args, "menu")?, str_arg(args, "item")?);
@@ -189,6 +194,27 @@ impl Server {
                     "{e}; deployed to {} and booted; the windows are {state}",
                     deployed.run_dir.display()
                 )))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Runs until a window, or an item in one, is as asked for
+    fn wait_for(&mut self, args: &Value) -> Result<ToolResult> {
+        let condition = Condition::from_args(args)?;
+        let application = opt_str(args, "application");
+        let budget = cycles_arg(args, "budget", Some(500_000_000))?;
+        let poll = cycles_arg(args, "poll", Some(2_000_000))?.max(MIN_POLL);
+        let d = self.driver()?;
+        match d.until_holds(&condition, application, poll, budget) {
+            Ok(waited) => Ok(ToolResult::text(format!(
+                "{condition}: after {waited} cycles"
+            ))),
+            Err(e) if e.downcast_ref::<Timeout>().is_some() => {
+                // What there is instead is the most useful thing to say
+                let state = state_json(d, None, REQUEST_BUDGET, true, false)
+                    .unwrap_or_else(|e| format!("(state unreadable: {e:#})"));
+                Ok(ToolResult::error(format!("{e}; the windows are {state}")))
             }
             Err(e) => Err(e),
         }
@@ -450,6 +476,34 @@ fn specs() -> Vec<ToolSpec> {
                     "max_bytes": {"type": "integer", "description": "Bytes to return at most (default 65536, at most 1048576)"},
                 }),
                 &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "wait_for",
+            description: format!(
+                "Runs the guest until a window, or an item in one, is as asked for: use it for what \
+                happens without input, or later, instead of reading `state` again and again. Give a \
+                `window` (its title, exact unless `contains`), an `item` (a control's title, a dialog \
+                item's text, or `#3` for a dialog item by number, as for click_item), or both. With \
+                an item, `value` waits for a control's value (1 for a ticked check box) and `text` for \
+                the item's text: an edit field's, or a control's title. With `absent`, it waits for the \
+                window or item to be gone. Only visible windows count. Without an `application` it \
+                reads the current process's windows; with one, as it is when it next asks for an \
+                event. Fails, with the windows, if it isn't so in `budget` cycles. {CYCLES}"
+            ),
+            schema: object(
+                &json!({
+                    "window": {"type": "string", "description": "Title of a window"},
+                    "contains": {"type": "boolean", "description": "The title only has to contain `window`"},
+                    "item": {"type": "string", "description": "A control's title, a dialog item's text, or #number"},
+                    "value": {"type": "integer", "description": "The item's control has this value"},
+                    "text": {"type": "string", "description": "The item's text or title is this"},
+                    "absent": {"type": "boolean", "description": "Wait for the window or item to be gone"},
+                    "application": {"type": "string", "description": "Read the windows when this application asks for an event"},
+                    "budget": {"type": "integer", "description": "Cycles to give up after (default 500000000)"},
+                    "poll": {"type": "integer", "description": "Cycles between looks (default 2000000)"},
+                }),
+                &[],
             ),
         },
         ToolSpec {

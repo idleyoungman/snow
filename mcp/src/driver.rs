@@ -21,6 +21,7 @@ use snow_core::renderer::DisplayBuffer;
 use snow_core::tickable::Tickable;
 use snow_core::util::mac::{Menu, MenuBar, Rect, Window, WindowList};
 
+use crate::condition::Condition;
 use crate::diagnosis::diagnose;
 use crate::keys;
 
@@ -28,6 +29,10 @@ use crate::keys;
 /// and a key only goes down, at the guest's next poll of the ADB devices
 /// (about every 80 ms, 2M cycles at 25 MHz)
 const POLL: u64 = 2_000_000;
+
+/// How long to wait for an application's next request for an event, to read
+/// what it shows, at least
+const REQUEST_WAIT: u64 = 50_000_000;
 
 /// Reads that find the Toolbox mid-change are retried this often, with a
 /// little run between
@@ -314,6 +319,33 @@ impl Driver {
         }
     }
 
+    /// Runs until `condition` holds of the windows, looking every `poll`
+    /// cycles, within `budget` cycles. The windows are the current process's,
+    /// or, with an `application`, as it is when it next asks for an event.
+    /// Returns the cycles it took.
+    pub fn until_holds(
+        &mut self,
+        condition: &Condition,
+        application: Option<&str>,
+        poll: u64,
+        budget: u64,
+    ) -> Result<u64> {
+        let start = self.cycles();
+        loop {
+            match self.windows(application, poll.max(REQUEST_WAIT)) {
+                Ok(list) if condition.holds(&list) => return Ok(self.cycles() - start),
+                Ok(_) => (),
+                // An application that doesn't ask for an event now may later
+                Err(e) if e.downcast_ref::<Timeout>().is_some() => (),
+                Err(e) => return Err(e),
+            }
+            if self.cycles() - start >= budget {
+                return Err(Timeout(format!("not met after {budget} cycles: {condition}")).into());
+            }
+            self.run(poll)?;
+        }
+    }
+
     // ---- Input
 
     /// Moves the mouse to the global point (x, y)
@@ -524,7 +556,7 @@ fn find_menu<'a>(bar: &'a MenuBar, title: &str) -> Result<&'a Menu> {
 
 /// System 7.5's Apple menu starts the text of items that have an icon with two
 /// NULs
-fn clean_text(text: &str) -> &str {
+pub(crate) fn clean_text(text: &str) -> &str {
     text.trim_start_matches('\0').trim_end()
 }
 
@@ -547,8 +579,6 @@ fn item_texts(menu: &Menu) -> Vec<&str> {
 /// It is an error for the item to be missing, or for the window to have
 /// several of it at different places.
 pub fn find_item(list: &WindowList, window: Option<&str>, item: &str) -> Result<Rect> {
-    let number = item.strip_prefix('#').and_then(|n| n.parse::<i16>().ok());
-    let matches = |text: &str| clean_text(text).eq_ignore_ascii_case(item.trim());
     let mut candidates = list
         .windows
         .iter()
@@ -556,25 +586,47 @@ pub fn find_item(list: &WindowList, window: Option<&str>, item: &str) -> Result<
         .filter(|w| window.is_none_or(|t| clean_text(&w.title).eq_ignore_ascii_case(t.trim())));
     let (win, found) = candidates
         .find_map(|w| {
-            let found = items_of(w, number, &matches);
+            let found = hits_in(w, item);
             (!found.is_empty()).then_some((w, found))
         })
         .ok_or_else(|| anyhow!("no item {item} in {}", describe(list, window)))?;
-    if found.windows(2).any(|pair| pair[0] != pair[1]) {
+    if found
+        .windows(2)
+        .any(|pair| pair[0].bounds != pair[1].bounds)
+    {
         bail!("{item} is in {} places in {:?}", found.len(), win.title);
     }
-    Ok(found[0])
+    Ok(found[0].bounds)
 }
 
-/// The bounds of what is `number` or matches `matches` in a window
-fn items_of(w: &Window, number: Option<i16>, matches: &impl Fn(&str) -> bool) -> Vec<Rect> {
+/// An item of a window that was asked for by name: where it is, and what it
+/// has to say
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    /// In global coordinates
+    pub bounds: Rect,
+    /// A control's value, including the control of a dialog item
+    pub value: Option<i16>,
+    /// A control's title, or a dialog item's text
+    pub text: Option<String>,
+}
+
+/// What is `item` in a window: a control's title, a dialog item's text, or
+/// `#<number>` for a dialog item by its number, matched ignoring case
+pub fn hits_in(w: &Window, item: &str) -> Vec<Hit> {
+    let number = item.strip_prefix('#').and_then(|n| n.parse::<i16>().ok());
+    let matches = |text: &str| clean_text(text).eq_ignore_ascii_case(item.trim());
     let mut found = vec![];
     if number.is_none() {
         found.extend(
             w.controls
                 .iter()
                 .filter(|c| c.visible && matches(&c.title))
-                .map(|c| c.bounds),
+                .map(|c| Hit {
+                    bounds: c.bounds,
+                    value: Some(c.value),
+                    text: Some(c.title.clone()),
+                }),
         );
     }
     if let Some(dialog) = &w.dialog {
@@ -583,7 +635,15 @@ fn items_of(w: &Window, number: Option<i16>, matches: &impl Fn(&str) -> bool) ->
                 Some(n) => i.number == n,
                 None => i.text.as_deref().is_some_and(matches),
             };
-            hit.then_some(i.bounds)
+            // A control item has its control's title and value
+            let control = i
+                .control
+                .and_then(|handle| w.controls.iter().find(|c| c.handle == handle));
+            hit.then(|| Hit {
+                bounds: i.bounds,
+                value: control.map(|c| c.value),
+                text: i.text.clone().or_else(|| control.map(|c| c.title.clone())),
+            })
         }));
     }
     found

@@ -103,6 +103,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls with their `kind`, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
+| `wait_for` | Runs until a window, or an item in one, is as asked for: see [Waiting for a condition](#waiting-for-a-condition). |
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
 | `choose_menu` | A menu item by name, `apple` for the Apple menu. |
 | `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
@@ -147,6 +148,42 @@ and `click_item` on the `Dialog` sample.
 
 Not checked: any machine but the Quadra 700. The emulator runs about 50M cycles a second here, so a call at
 the 5G limit takes about a minute and a half of wall time.
+
+## Waiting for a condition
+
+`wait_idle` says the application waits for input, not that it did what was asked. `wait_for` runs
+the guest until what the windows show is as asked for, so that an agent doesn't read `state` again
+and again. A condition is a window, an item, or both:
+
+| Argument | Meaning |
+|---|---|
+| `window` | The title of a visible window, ignoring case and trailing space; exact unless `contains` |
+| `item` | A control's title, a dialog item's text, or `#3` for a dialog item by number: as for `click_item` |
+| `value` | With `item`: the control, or the control of a dialog item, has this value (1 for a ticked check box) |
+| `text` | With `item`: its text, an edit field's or a control's title, is this |
+| `absent` | Wait for the window or item to be gone. It has no `value` or `text` |
+
+A condition that says nothing, or that can't mean anything (a `value` with no `item`, a `contains`
+with no `window`), is refused at once. Only visible windows count. Without an `application` it reads
+the current process's windows, as `state` does; with one, as that application is when it next asks
+for an event, and an application that doesn't ask is waited for again, not given up on. It looks
+every `poll` cycles (2M by default, at least 100K) and gives up after `budget` (500M by default):
+the error says what it waited for, and gives the windows. On success it says what held and how
+many cycles it took.
+
+The condition is a question about one reading of the windows (`Condition::holds` in
+`mcp/src/condition.rs`) and has no idea of time, which the driver adds (`Driver::until_holds`). The
+lookup of an item by name is the one `click_item` uses, now returning what the item says as well as
+where it is (`hits_in`), so that the two can't disagree about what an item is.
+
+Checked live, with LoopTest, over the MCP protocol, with no `wait_idle`: "Count: 0" was there at
+once; after a click, "Count: 1" took 22K cycles; after File/Settings..., the dialog's edit field
+`#4` took 7.4M cycles; typed "snow" matched `#4` with that text 55K cycles later; "Shout" with value
+1 after a click; "SNOW" in the title with `contains` after OK; and `#4` `absent` once the dialog
+was gone. A window "Count: 99" with a budget of 20M failed after 20M cycles, with the windows.
+
+Not done: a condition on the menus, on a window's bounds, or on what a program draws; more than one
+condition at once (call it twice); and waiting for something not to change.
 
 ## The deploy loop
 
@@ -565,8 +602,9 @@ rest is coverage that can grow as programs need it.
   been tried.
 
 **Workflow**
-- No assertions: the agent reads `state` and compares by hand. A tool that waits for a condition,
-  such as a window title or a control value, would shorten that.
+- `wait_for` waits for a window title or an item's value or text ([Waiting for a condition](#waiting-for-a-condition)),
+  but there is no assertion that fails at once: a check of the state now, without waiting, is still
+  `state` and a comparison by hand. Nothing says a condition is not true, with no wait.
 - No save and load of guest state, although Snow's `savestates` feature exists.
 - Run folders accumulate: the server never deletes them, by design.
 
