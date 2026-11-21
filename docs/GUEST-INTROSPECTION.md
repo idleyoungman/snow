@@ -141,8 +141,10 @@ itself):
   session (which also replaces the running Mac) comes up with the Finder idle, no "shut down
   improperly" alert, and the Trash window still open from before.
 
-Not checked: `click_item` and `key` against a live Mac (only their lookup and key-table tests),
-and any machine but the Quadra 700. The emulator runs about 50M cycles a second here, so a call at
+`key` has since been checked live (Return ended `HelloWorld`: see [The deploy loop](#the-deploy-loop)),
+and `click_item` on the `Dialog` sample.
+
+Not checked: any machine but the Quadra 700. The emulator runs about 50M cycles a second here, so a call at
 the 5G limit takes about a minute and a half of wall time.
 
 ## The deploy loop
@@ -187,7 +189,22 @@ Checked live:
 - `Dialog.bin`, the Retro68 sample (built as in [Building Retro68](#building-retro68), against
   Apple's Universal Interfaces), deployed and went idle in the Startup Items launch. `state` read
   its dialog items; `click_item` on "Check Box" and "Radio 2" changed their values (Radio 1
-  cleared), and `type_text` changed the edit item's text from "Edit Text Item" to "hello".
+  cleared), and `type_text` changed the edit item's text from "Edit Text Item" to "hello";
+- `HelloWorld.bin`, the Retro68 console sample, deployed and went idle after about 495M cycles
+  (16 event requests). `state` read one window, "Retro68 Console" at `[5,45,635,475]`, and no
+  menus. The text it printed ("Hello, world." and "(Press Return)") is QuickDraw drawing, not a
+  dialog item or TextEdit field, so only `screenshot` shows it. `key` with `return` ended the
+  program: after `wait_idle` the Finder was the application asking, and the window was gone. There
+  is no exit status; the window disappearing and the Finder asking again are the only signs.
+  `wait_idle` without an `application` then named the Finder;
+- `Raytracer.bin` (the C version) launched from Startup Items, but `deploy` failed with "not idle
+  after 3000000000 cycles". The program was deployed and booted, and the error carried its windows:
+  one, "Raytracer (C Version)" at `[5,45,635,475]`, no menus. The render took about 6G cycles in
+  all (about 55% done at 3G) and ended with a "pps = 969" box drawn by the program, readable only
+  in a `screenshot`. It never goes idle because `raytracer.c` never asks for an event: after
+  drawing it loops on `while(!Button())`, which reads the mouse directly, so `wait_idle` has no
+  request to count. For a program like that, use `run` for a fixed number of cycles and then
+  `screenshot`. Not tried: clicking to end it.
 
 **Not checked:** an application built from our own source, as only Retro68's samples have been
 deployed; "Quit" in the sample; and the Startup Items launch of an application that wants a
@@ -195,6 +212,10 @@ document. `cargo test` makes folders in `snow-mcp-tests` in the temporary direct
 leaves.
 
 Not done, in rough order of what a development loop would want next:
+- **A deploy that doesn't wait for idle.** A program that polls `Button()` or the keyboard
+  directly, as the `Raytracer` sample does, never asks for an event, so `deploy` reports a
+  failure although the program launched. An option to return the windows instead, or to run for a
+  fixed number of cycles, would cover it.
 - **Getting results out.** A program that writes a file (as the mac-tests testers do) leaves it
   in the run folder's disk image, which the guest caches until a shutdown or a flush. Reading it
   with `hcopy` after a clean shutdown is safe; reading while the guest runs isn't.
