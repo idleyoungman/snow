@@ -1,4 +1,5 @@
-//! Macintosh text encoding helpers.
+//! Macintosh helpers: text encoding, and reading Toolbox data structures
+//! from guest memory.
 
 use crate::bus::Address;
 
@@ -18,57 +19,182 @@ pub fn macroman_to_utf8(bytes: &[u8]) -> String {
         .collect()
 }
 
+mod window;
+
+pub use window::{
+    Control, ControlHilite, Dialog, DialogItem, DialogItemKind, Window, WindowKind, WindowList,
+    read_window_list,
+};
+
+/// Low-memory globals of the Classic Mac OS
+mod lowmem {
+    use crate::bus::Address;
+
+    /// Name of the current application (Str31)
+    pub const CUR_AP_NAME: Address = 0x0910;
+    /// Size of the scrap (long)
+    pub const SCRAP_SIZE: Address = 0x0960;
+    /// Handle to the scrap
+    pub const SCRAP_HANDLE: Address = 0x0964;
+    /// Scrap state (word): negative when the scrap is on disk
+    pub const SCRAP_STATE: Address = 0x096A;
+    /// Pointer to the frontmost window
+    pub const WINDOW_LIST: Address = 0x09D6;
+    /// Current address mode (byte): zero for 24-bit
+    pub const MMU32BIT: Address = 0x0CB2;
+}
+
+/// Guest memory, read as the Toolbox lays it out: big-endian values, and
+/// pointers and handles in the current address mode.
+struct Guest<F> {
+    read: F,
+    address_mask: Address,
+}
+
+impl<F: FnMut(Address) -> Option<u8>> Guest<F> {
+    /// `read` reads a byte of memory at a logical address
+    fn new(mut read: F) -> Option<Self> {
+        // In 24-bit mode the top byte of a pointer is ignored, and the Memory
+        // Manager keeps a handle's flags in its master pointer's.
+        let address_mask = if read(lowmem::MMU32BIT)? == 0 {
+            0x00FF_FFFF
+        } else {
+            Address::MAX
+        };
+        Some(Self { read, address_mask })
+    }
+
+    fn u8(&mut self, addr: Address) -> Option<u8> {
+        (self.read)(addr)
+    }
+
+    fn u16(&mut self, addr: Address) -> Option<u16> {
+        Some(u16::from_be_bytes([
+            self.u8(addr)?,
+            self.u8(addr.wrapping_add(1))?,
+        ]))
+    }
+
+    fn i16(&mut self, addr: Address) -> Option<i16> {
+        self.u16(addr).map(|v| v as i16)
+    }
+
+    fn u32(&mut self, addr: Address) -> Option<u32> {
+        Some((u32::from(self.u16(addr)?) << 16) | u32::from(self.u16(addr.wrapping_add(2))?))
+    }
+
+    fn bytes(&mut self, addr: Address, len: u32) -> Option<Vec<u8>> {
+        (0..len).map(|i| self.u8(addr.wrapping_add(i))).collect()
+    }
+
+    /// The pointer or handle stored at `addr`
+    fn ptr(&mut self, addr: Address) -> Option<Address> {
+        Some(self.u32(addr)? & self.address_mask)
+    }
+
+    /// What `handle` points to. None for a nil handle or a purged block.
+    fn deref(&mut self, handle: Address) -> Option<Address> {
+        if handle == 0 {
+            return None;
+        }
+        Some(self.ptr(handle)?).filter(|&p| p != 0)
+    }
+
+    /// Whether the guest runs in 32-bit mode, with 32-bit heap zones
+    fn is_32_bit(&self) -> bool {
+        self.address_mask == Address::MAX
+    }
+
+    /// The logical size of the relocatable block `handle` refers to, from the
+    /// Memory Manager's header in front of the block
+    fn handle_size(&mut self, handle: Address) -> Option<u32> {
+        let block = self.deref(handle)?;
+        let (header_len, physical, correction) = if self.is_32_bit() {
+            // Tag, flags, reserved, size correction; physical size; relative
+            // handle
+            let header = block.wrapping_sub(12);
+            let correction = self.u8(header.wrapping_add(3))?;
+            (12, self.u32(header.wrapping_add(4))?, u32::from(correction))
+        } else {
+            // Tag and size correction, then the physical size in 24 bits;
+            // relative handle
+            let first = self.u32(block.wrapping_sub(8))?;
+            (8, first & 0x00FF_FFFF, (first >> 24) & 0x0F)
+        };
+        physical.checked_sub(header_len + correction)
+    }
+
+    /// The bytes of the relocatable block `handle` refers to, if it is no
+    /// larger than `max_len`
+    fn handle_bytes(&mut self, handle: Address, max_len: u32) -> Option<Vec<u8>> {
+        let len = self.handle_size(handle).filter(|&len| len <= max_len)?;
+        let block = self.deref(handle)?;
+        self.bytes(block, len)
+    }
+
+    /// A Pascal string
+    fn pstring(&mut self, addr: Address) -> Option<String> {
+        let len = self.u8(addr)?;
+        Some(macroman_to_utf8(
+            &self.bytes(addr.wrapping_add(1), len.into())?,
+        ))
+    }
+
+    fn rect(&mut self, addr: Address) -> Option<Rect> {
+        Some(Rect {
+            top: self.i16(addr)?,
+            left: self.i16(addr.wrapping_add(2))?,
+            bottom: self.i16(addr.wrapping_add(4))?,
+            right: self.i16(addr.wrapping_add(6))?,
+        })
+    }
+
+    /// The bounding box of the region whose handle is stored at `addr`: None
+    /// if it can't be read, Some(None) for a nil handle.
+    fn region_bounds(&mut self, addr: Address) -> Option<Option<Rect>> {
+        match self.ptr(addr)? {
+            0 => Some(None),
+            // rgnSize (word), then rgnBBox
+            handle => self
+                .deref(handle)
+                .and_then(|r| self.rect(r.wrapping_add(2)))
+                .map(Some),
+        }
+    }
+}
+
 /// Reads the TEXT scrap of the Classic Mac OS Scrap Manager.
 ///
 /// `read` reads a byte of memory at a logical address. Returns `None` if the
 /// scrap is not in memory, empty, or contains no TEXT entry, or if it can't be
 /// read.
-pub fn read_scrap_text(mut read: impl FnMut(Address) -> Option<u8>) -> Option<String> {
-    fn read_u32(read: &mut impl FnMut(Address) -> Option<u8>, addr: Address) -> Option<u32> {
-        let mut value = 0;
-        for i in 0..4 {
-            value = (value << 8) | u32::from(read(addr.wrapping_add(i))?);
-        }
-        Some(value)
-    }
+pub fn read_scrap_text(read: impl FnMut(Address) -> Option<u8>) -> Option<String> {
+    let mut guest = Guest::new(read)?;
 
-    // scrapState: negative means scrap is on disk, not in RAM
-    if read_u32(&mut read, 0x096A)? & 0x8000_0000 != 0 {
+    if guest.u16(lowmem::SCRAP_STATE)? & 0x8000 != 0 {
         return None;
     }
 
-    let scrap_size = read_u32(&mut read, 0x0960)?;
+    let scrap_size = guest.u32(lowmem::SCRAP_SIZE)?;
     if scrap_size == 0 || scrap_size > 1024 * 1024 {
         return None;
     }
 
-    let handle = read_u32(&mut read, 0x0964)?;
-    if handle == 0 {
-        return None;
-    }
-
-    // Dereference Handle: handle - master pointer - scrap data
-    let master_ptr = read_u32(&mut read, handle)?;
-    if master_ptr == 0 {
-        return None;
-    }
+    let handle = guest.ptr(lowmem::SCRAP_HANDLE)?;
+    let scrap = guest.deref(handle)?;
 
     // Walk scrap entries looking for 'TEXT'
     let mut offset = 0;
     while offset + 8 <= scrap_size {
-        let addr = master_ptr.wrapping_add(offset);
-        let type_code = read_u32(&mut read, addr)?;
-        let data_len = read_u32(&mut read, addr.wrapping_add(4))?;
+        let addr = scrap.wrapping_add(offset);
+        let type_code = guest.u32(addr)?;
+        let data_len = guest.u32(addr.wrapping_add(4))?;
         if data_len > scrap_size - offset - 8 {
             return None;
         }
 
         if type_code == u32::from_be_bytes(*b"TEXT") {
-            let data_addr = addr.wrapping_add(8);
-            let mut text = Vec::with_capacity(data_len as usize);
-            for i in 0..data_len {
-                text.push(read(data_addr.wrapping_add(i))?);
-            }
+            let text = guest.bytes(addr.wrapping_add(8), data_len)?;
             return Some(macroman_to_utf8(&text));
         }
 
@@ -76,6 +202,15 @@ pub fn read_scrap_text(mut read: impl FnMut(Address) -> Option<u8>) -> Option<St
         offset += 8 + ((data_len + 1) & !1);
     }
     None
+}
+
+/// A QuickDraw rectangle
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub top: i16,
+    pub left: i16,
+    pub bottom: i16,
+    pub right: i16,
 }
 
 /// Converts a UTF-8 string into MacRoman bytes, replacing unsupported
@@ -136,6 +271,7 @@ mod scrap_tests {
     /// Memory with a scrap of a PICT entry of 3 bytes and a TEXT entry
     fn memory() -> HashMap<u32, u8> {
         let mut mem = HashMap::new();
+        put(&mut mem, 0x0CB2, &[1]);
         put(&mut mem, 0x0960, &[0, 0, 0, 25]);
         put(&mut mem, 0x0964, &0x1000_u32.to_be_bytes());
         put(&mut mem, 0x096A, &[0, 0, 0, 0]);

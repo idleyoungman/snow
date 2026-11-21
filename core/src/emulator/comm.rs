@@ -94,6 +94,9 @@ pub enum EmulatorCommand {
     /// Reads the text of the guest's clipboard: answered by
     /// [`EmulatorEvent::ScrapText`]
     ReadScrapText,
+    /// Reads the Window Manager's window list of the current application:
+    /// answered by [`EmulatorEvent::WindowList`]
+    ReadWindowList,
     /// Looks for bytes from an address on: answered by
     /// [`EmulatorEvent::MemorySearchResult`]
     MemorySearch {
@@ -228,6 +231,9 @@ pub enum EmulatorEvent {
     MemorySearchResult(Option<Address>),
     /// The text of the guest's clipboard, if it has any
     ScrapText(Option<String>),
+    /// The current application's windows, front to back, if the window list
+    /// can be read
+    WindowList(Option<crate::util::mac::WindowList>),
     RecordedInput(InputRecording),
     InstructionHistory(Vec<HistoryEntry>),
     PeripheralDebug(DebuggableProperties),

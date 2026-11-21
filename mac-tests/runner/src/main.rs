@@ -19,6 +19,8 @@
 //! - `RUNNER_UNTIL`: a text the guest writes when it is done: the run stops once the image of
 //!   the disk at SCSI ID 0 holds it more times than at the start (checked every 1G cycles).
 //!   Snow's disks are files mapped in memory, so what the guest writes is in the file at once.
+//! - `RUNNER_WINDOWS`: set to log the Window Manager's window list every 1/8 of the run, and at
+//!   the end
 //!
 //! Built with the `afp` feature, it puts the built-in AppleTalk node on SCC channel B (the
 //! printer port) when `SNOW_AFP_ROOT` is set, sharing that folder as a read-only AFP volume.
@@ -34,6 +36,7 @@ use snow_core::emulator::comm::{EmulatorCommand, EmulatorEvent, EmulatorSpeed};
 use snow_core::emulator::{Emulator, MachineConfig};
 use snow_core::mac::MacModel;
 use snow_core::tickable::{Tickable, Ticks};
+use snow_core::util::mac::WindowList;
 
 fn save_png(path: &str, width: u16, height: u16, rgba: &[u8]) -> Result<()> {
     let mut encoder = png::Encoder::new(File::create(path)?, width.into(), height.into());
@@ -44,6 +47,56 @@ fn save_png(path: &str, width: u16, height: u16, rgba: &[u8]) -> Result<()> {
 }
 
 /// The value of an environment variable, if it is set
+fn log_windows(list: Option<&WindowList>) {
+    let Some(list) = list else {
+        log::info!("window list: unreadable");
+        return;
+    };
+    let application = list.application.as_deref().unwrap_or("(no application yet)");
+    log::info!("windows of {application:?}: {}", list.windows.len());
+    for w in &list.windows {
+        log::info!(
+            "  {:#010x} {:?} {:?} visible={} hilited={} structure={:?} content={:?}",
+            w.ptr,
+            w.title,
+            w.kind,
+            w.visible,
+            w.hilited,
+            w.structure,
+            w.content
+        );
+        for c in &w.controls {
+            log::info!(
+                "    control {:?} {:?} value={} ({}..{}) visible={} bounds={:?}",
+                c.title,
+                c.hilite,
+                c.value,
+                c.min,
+                c.max,
+                c.visible,
+                c.bounds
+            );
+        }
+        if let Some(dialog) = &w.dialog {
+            log::info!(
+                "    dialog: default item {}, edit field {:?}",
+                dialog.default_item,
+                dialog.edit_field
+            );
+            for item in &dialog.items {
+                log::info!(
+                    "    item {} {:?} enabled={} text={:?} bounds={:?}",
+                    item.number,
+                    item.kind,
+                    item.enabled,
+                    item.text,
+                    item.bounds
+                );
+            }
+        }
+    }
+}
+
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
@@ -189,6 +242,7 @@ fn main() -> Result<()> {
     let mut next_until = UNTIL_PERIOD;
 
     let shots = env("RUNNER_SHOTS").is_some();
+    let windows = env("RUNNER_WINDOWS").is_some();
     let mut last_frame = None;
     let mut next_report = cycles / 8;
     let mut report = 0;
@@ -208,6 +262,7 @@ fn main() -> Result<()> {
                     }
                 }
                 EmulatorEvent::UserMessage(_, message) => log::info!("{message}"),
+                EmulatorEvent::WindowList(list) => log_windows(list.as_ref()),
                 _ => (),
             }
         }
@@ -216,6 +271,9 @@ fn main() -> Result<()> {
             if shots && let Some(frame) = &last_frame {
                 let path = format!("{}-{report}.png", screenshot.trim_end_matches(".png"));
                 save_png(&path, frame.width(), frame.height(), frame)?;
+            }
+            if windows {
+                cmd.send(EmulatorCommand::ReadWindowList)?;
             }
             next_report += cycles / 8;
             report += 1;
@@ -230,6 +288,16 @@ fn main() -> Result<()> {
             }
         }
         emu.tick(1, ())?;
+    }
+
+    if windows {
+        cmd.send(EmulatorCommand::ReadWindowList)?;
+        emu.tick(1, ())?;
+        while let Ok(event) = events.try_recv() {
+            if let EmulatorEvent::WindowList(list) = event {
+                log_windows(list.as_ref());
+            }
+        }
     }
 
     if let Some(frame) = last_frame {

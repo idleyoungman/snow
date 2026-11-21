@@ -1641,6 +1641,13 @@ impl Tickable for Emulator {
                         });
                         self.event_sender.send(EmulatorEvent::ScrapText(text))?;
                     }
+                    EmulatorCommand::ReadWindowList => {
+                        let config = &mut self.config;
+                        let windows = crate::util::mac::read_window_list(|addr| {
+                            config.cpu_inspect_read(addr, false)
+                        });
+                        self.event_sender.send(EmulatorEvent::WindowList(windows))?;
+                    }
                     EmulatorCommand::MemorySearch {
                         start,
                         needle,
