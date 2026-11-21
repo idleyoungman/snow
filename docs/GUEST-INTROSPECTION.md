@@ -100,6 +100,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | Tool | What |
 |---|---|
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). A program that runs but never waits for input is a result (`idle: false`, why, the windows), not an error. |
+| `launch` | Starts a program on the Mac that is running, without a reboot, from a floppy: see [Starting a program without a reboot](#starting-a-program-without-a-reboot). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls with their `kind`, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
@@ -289,11 +290,76 @@ each test removes its own folder when it ends.
 Not done, in rough order of what a development loop would want next:
 - **Output and exit status** as LaunchAPPL gives them, over its serial protocol, which wants
   `LaunchAPPLServer` in the guest and a host end for Snow's serial bridge.
-- **No reboot:** a floppy image with the program, inserted into the running Mac
-  (`InsertFloppy`), then started through the Finder. It keeps guest state and saves 8 seconds, but
-  relies on Finder behaviour, and a crash still means a reboot.
 - A launch of other kinds: a document opened with the program, a System 6 disk (no Startup Items:
   put the program at the root and start it by name).
+
+## Starting a program without a reboot
+
+`deploy` boots a fresh copy of the disk for every program, about 10 seconds. `launch` starts one in
+the Mac that is running, in 2.6 s the first time and 4 to 5 s when it has to quit the last one. It
+works as Retro68's Launcher does for Mini vMac: a program on a floppy that is inserted is started
+by an application that waits for it.
+
+How it is used: `deploy` SnowLaunch once (`mcp/launcher`, built as LoopTest is, with the CMake
+toolchain file: `cmake -S mcp/launcher -B <build folder> -DCMAKE_TOOLCHAIN_FILE=…` and `make`; it
+makes `SnowLaunch.bin`). Then `launch` as often as you like with the program's MacBinary: the tool
+
+1. checks that SnowLaunch answers (asks for an event), and quits the last program if SnowLaunch
+   isn't waiting for a disk: Command-Q, and if that isn't enough, Command-Option-Escape and a
+   click on the Force Quit button;
+2. makes an 800K floppy image in a folder of its own, formatted with `hformat` and the program
+   copied to it with `hcopy -m` (`Hfsutils::make_floppy`; a program of more than about 768K is
+   refused: deploy it), and puts it in the internal drive, write-protected, with `InsertFloppy`;
+3. waits for the program to be idle by name, and reports as `deploy` does (the name, `idle`, and
+   for one that runs but never waits, `idle: false` with why and the windows). The folder with the
+   image is removed again.
+
+SnowLaunch is `mcp/launcher/snowlaunch.c`. It waits for a disk event; with one application on the
+disk it launches it with `launchContinue`, so that it keeps running in the background, and when
+that process is gone, quit or ended by the system, it ejects the disk and waits for the next. Its
+window title says which: "SnowLaunch: waiting for a disk", "SnowLaunch: LoopTest is running", or
+what went wrong. The host reads the title, with `wait_for`'s condition.
+
+Things found on the way, which the code now allows for:
+- **A disk event goes to the frontmost process.** So a disk can only be started while SnowLaunch is
+  in front, which is when the last program has gone: hence the quit.
+- **`CurApName` is of the process that is executing, not of the one in front.** SnowLaunch
+  executes too, when it takes its turns in the background, so "the current application" said
+  SnowLaunch while LoopTest was in front, and the first version didn't quit LoopTest. SnowLaunch's
+  own title says whether a program it started is still running.
+- **`LaunchApplication`'s result can't be trusted, and the process serial number needs the whole
+  block.** Retro68's Launcher passes the name in `reserved1` and a `launchEPBLength` of 6, and
+  never looks at the result. The Process Manager only fills in what the length covers, so the
+  process was never learned, and SnowLaunch took a launched program for a failed launch, ejected
+  its disk and left LoopTest stuck on "Please insert the disk: Snow". It now passes an `FSSpec`,
+  `extendedBlockLen` and `launchContinue | launchNoFileFlags`, and the test of success is that the
+  process exists (`GetProcessInformation`).
+- **A floppy is ejected by its volume reference number, not its drive number.** With the drive
+  number, the volume stayed on the desktop, offline, and the system asked for it when the next disk
+  had the same name. It is looked up with `GetVInfo` when the disk mounts.
+- **A hung program starves the launcher.** Background applications only run when the one in front
+  asks for an event, so with LoopTest in a loop SnowLaunch doesn't answer. `launch` takes that for
+  a launcher that is starved, not one that isn't there, if the current application is not the
+  Finder (which it must not Force Quit); a launcher that was never deployed gives "isn't running".
+- **Force Quit's dialog isn't a window of the application, and it ignores the keyboard.**
+  Command-Option-Escape brings up 'Force "LoopTest" to quit?' from the Process Manager. `state`
+  can't see it, and Return, though Force Quit is its default button, did nothing. A click on the
+  button works. The dialog is centred on the screen, so the button is at the centre plus (104, −52):
+  a 640×480 screen with System 7.5. That is the one fragile number here.
+
+Checked live, with LoopTest and the real protocol: launch gave "Count: 0" 2.6 s after SnowLaunch was
+up; "Increment" gave "Count: 1"; a second launch quit it with Command-Q (`previous: Quit`) and
+gave a fresh "Count: 0" in 4 to 5 s; a launch while LoopTest was hung (Test/Hang) gave
+`previous: ForceQuit` and a fresh instance (11 s, most of it waiting out the quit); a launch after a
+crash (Test/Illegal Instruction) found SnowLaunch already waiting (`AlreadyThere`) and gave a fresh
+instance. The tests (`make_floppy`: size, call order, a program too big, an existing image) don't
+need a Mac.
+
+What a launch isn't: a fresh disk. What the last program wrote stays, as does PRAM, so a program
+that leaves a file behind can change the next run, which `deploy` can't. Not checked: a program
+that asks to save changes when it gets Command-Q (it would wait out the quit, then be forced), a
+program of more than 800K, another screen size or system version (for Force Quit), System 6,
+`launch` with a program whose name isn't ASCII, and two launches of different programs in a row.
 
 ## Building Retro68
 
@@ -578,8 +644,9 @@ rest is coverage that can grow as programs need it.
 **Deploy and launch**
 - Only one program of our own has been deployed, [LoopTest](#looptest-a-program-of-our-own). One
   that needs a document or a larger partition may behave differently.
-- Each deploy is a full boot (8 to 10 seconds). The no-reboot route, a floppy image inserted into
-  the running Mac, isn't built.
+- Each deploy is a full boot (about 10 seconds). `launch` starts a program in the running Mac in
+  2.6 to 5 seconds, from an 800K floppy, so for a program small enough; the guest keeps what the
+  last program did ([Starting a program without a reboot](#starting-a-program-without-a-reboot)).
 - Only the Quadra 700 with System 7.5 has been used. System 6 has no Startup Items folder and
   needs another launch path.
 - INITs and other non-applications can be installed with `folder`, but not observed:
@@ -624,7 +691,7 @@ In rough order:
    crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
-   the items under [The deploy loop](#the-deploy-loop): output and exit status, no reboot.
+   the items under [The deploy loop](#the-deploy-loop): output and exit status.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, and TextEdit fields outside dialogs. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
    content no Toolbox structure describes.

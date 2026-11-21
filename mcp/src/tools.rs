@@ -21,6 +21,9 @@ const MAX_CYCLES: u64 = 5_000_000_000;
 /// The cycles a wait for an application's next event request takes by default
 const REQUEST_BUDGET: u64 = 200_000_000;
 
+/// The application that starts programs from floppies: `launch` needs it
+const LAUNCHER: &str = "SnowLaunch";
+
 /// The fewest cycles between two looks of `wait_for`
 const MIN_POLL: u64 = 100_000;
 
@@ -48,6 +51,7 @@ impl Server {
             "state" => self.state(args),
             "read_file" => self.read_file(args),
             "wait_for" => self.wait_for(args),
+            "launch" => self.launch(args),
             "wait_idle" => self.wait_idle(args),
             "choose_menu" => {
                 let (menu, item) = (str_arg(args, "menu")?, str_arg(args, "item")?);
@@ -161,9 +165,23 @@ impl Server {
         report.insert("run_dir".into(), json!(deployed.run_dir));
         report.insert("disk".into(), json!(deployed.disk));
         let budget = cycles_arg(args, "budget", Some(3_000_000_000))?;
+        let context = format!("deployed to {} and booted", deployed.run_dir.display());
+        self.started(&deployed.application, budget, report, &context)
+    }
+
+    /// Waits for a program that has just been started to wait for input, and
+    /// says how it went: `report` is what to tell, and `context` goes with an
+    /// error.
+    fn started(
+        &mut self,
+        application: &str,
+        budget: u64,
+        mut report: Map<String, Value>,
+        context: &str,
+    ) -> Result<ToolResult> {
         let d = self.driver()?;
         // Not idle until the application has started and waits for input
-        match d.until_idle(20_000_000, budget, Some(&deployed.application)) {
+        match d.until_idle(20_000_000, budget, Some(application)) {
             Ok(idle) => {
                 report.insert("idle_after_cycles".into(), json!(d.cycles()));
                 report.insert("requests".into(), json!(idle.requests));
@@ -178,7 +196,7 @@ impl Server {
                     .windows(None, 0)
                     .ok()
                     .and_then(|list| list.application)
-                    .is_some_and(|current| current == deployed.application);
+                    .is_some_and(|current| current == application);
                 let state = state_json(d, None, REQUEST_BUDGET, true, false)
                     .unwrap_or_else(|e| format!("(state unreadable: {e:#})"));
                 if running {
@@ -191,12 +209,56 @@ impl Server {
                     return Ok(ToolResult::text(Value::Object(report).to_string()));
                 }
                 Ok(ToolResult::error(format!(
-                    "{e}; deployed to {} and booted; the windows are {state}",
-                    deployed.run_dir.display()
+                    "{e}; {context}; the windows are {state}"
                 )))
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Starts a program on the Mac that is running, without a reboot: the
+    /// application that is running quits, a floppy with the program is put in
+    /// the drive, and SnowLaunch, which has been running since a deploy of it,
+    /// starts it
+    fn launch(&mut self, args: &Value) -> Result<ToolResult> {
+        let app = Path::new(str_arg(args, "app")?);
+        let launcher = opt_str(args, "launcher").unwrap_or(LAUNCHER);
+        let budget = cycles_arg(args, "budget", Some(3_000_000_000))?;
+        let hfs =
+            std::env::var_os("SNOW_MCP_HFSUTILS").map_or_else(Hfsutils::default, Hfsutils::in_dir);
+        let d = self.driver()?;
+        let disk = d.disk().context("the Mac has no boot disk")?.to_owned();
+
+        // The launcher has to be running: deploy it first. One that doesn't
+        // answer may be starved by a hung program in front of it, which
+        // has to be quit: that is, if it isn't the Finder that is running.
+        if !d.launcher_answers(launcher)? {
+            match d.current_application()? {
+                Some(current) if current != "Finder" && current != launcher => (),
+                _ => bail!(
+                    "{launcher} isn't running: deploy it (mcp/launcher builds it) and launch after that"
+                ),
+            }
+        }
+        // What its window says when no program it started is running, and
+        // its disk is out
+        let waiting =
+            Condition::from_args(&json!({"window": "waiting for a disk", "contains": true}))?;
+        let quit = d.quit_launched(launcher, &waiting)?;
+
+        // The folder is removed when this ends: the emulator has read the image by then
+        let work = deploy::Scratch::new(
+            disk.parent().context("the disk image has no folder")?,
+            "launch",
+        )?;
+        let image = work.join("program.img");
+        let name = hfs.make_floppy(app, &image, &work)?;
+        d.insert_floppy(&image)?;
+
+        let mut report = Map::new();
+        report.insert("application".into(), json!(name));
+        report.insert("previous".into(), json!(format!("{quit:?}")));
+        self.started(&name, budget, report, "launched from a floppy")
     }
 
     /// Runs until a window, or an item in one, is as asked for
@@ -476,6 +538,25 @@ fn specs() -> Vec<ToolSpec> {
                     "max_bytes": {"type": "integer", "description": "Bytes to return at most (default 65536, at most 1048576)"},
                 }),
                 &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "launch",
+            description: "Starts a built program on the Mac that is running, without a reboot (deploy \
+                is a fresh boot, about 10 seconds). The program that is running is quit, with Command-Q, \
+                and Force Quit if it won't; a floppy with the MacBinary `app` (an 800K disk, so a \
+                small program) is put in the drive, and SnowLaunch starts it. SnowLaunch has to be \
+                running: deploy it once (mcp/launcher builds it), then launch as often as you like. \
+                Reports as deploy does: the name to pass as `application`, and whether it is idle. \
+                What the program changed in the guest, such as the files it wrote, stays: it is not a \
+                fresh disk. Needs hfsutils, as deploy does.".into(),
+            schema: object(
+                &json!({
+                    "app": {"type": "string", "description": "Path of the program as MacBinary (.bin)"},
+                    "launcher": {"type": "string", "description": "Name of the launcher application (default SnowLaunch)"},
+                    "budget": {"type": "integer", "description": "Cycles to give up after (default 3000000000)"},
+                }),
+                &["app"],
             ),
         },
         ToolSpec {

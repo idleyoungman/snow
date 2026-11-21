@@ -133,6 +133,56 @@ impl Hfsutils {
     }
 }
 
+/// The size of the floppy a program is put on: a Mac's 800K disk, which Snow
+/// takes as a raw image
+pub const FLOPPY_BYTES: u64 = 800 * 1024;
+
+/// Room the file system needs on a floppy, at most
+const FLOPPY_OVERHEAD: u64 = 32 * 1024;
+
+impl Hfsutils {
+    /// Makes `image`, which is new, an 800K floppy with the MacBinary file
+    /// `macbinary` on it, and returns the program's name. Fails if the program
+    /// doesn't fit.
+    ///
+    /// `home` is a folder to keep hfsutils' state in.
+    pub fn make_floppy(&self, macbinary: &Path, image: &Path, home: &Path) -> Result<String> {
+        let name = macbinary_name(macbinary)?;
+        let size = std::fs::metadata(macbinary)
+            .with_context(|| format!("reading {macbinary:?}"))?
+            .len();
+        if size + FLOPPY_OVERHEAD > FLOPPY_BYTES {
+            bail!(
+                "{name:?} is {size} bytes, more than an 800K floppy takes: deploy it instead, \
+                 which boots a disk it is installed on"
+            );
+        }
+        std::fs::File::create_new(image)
+            .and_then(|f| f.set_len(FLOPPY_BYTES))
+            .with_context(|| format!("making {image:?}"))?;
+        self.run(
+            "hformat",
+            home,
+            &[
+                "-f".as_ref(),
+                "-l".as_ref(),
+                "Snow".as_ref(),
+                image.as_os_str(),
+            ],
+        )?;
+        self.run("hmount", home, &[image.as_os_str()])?;
+        let copied = self.run(
+            "hcopy",
+            home,
+            &["-m".as_ref(), macbinary.as_os_str(), ":".as_ref()],
+        );
+        let unmounted = self.run("humount", home, &[]);
+        copied?;
+        unmounted?;
+        Ok(name)
+    }
+}
+
 /// A folder made new, which is removed with what is in it when this is
 /// dropped. It is the folder [`new_run_dir`] just made, so nothing else is in
 /// it, and it is the only thing in this module that is ever removed.
@@ -360,6 +410,7 @@ mod tests {
                 body.to_string()
             }
         };
+        script("hformat", failing("hformat", "exit 0"));
         script("hmount", failing("hmount", "exit 0"));
         script("hls", failing("hls", &format!("cat {volume:?}")));
         script(
@@ -597,6 +648,54 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_floppy_is_800k_with_the_program_copied_onto_it() {
+        let dir = scratch("floppy");
+        let hfs = fake_hfsutils(&dir, None);
+        let app = macbinary(&dir, "Hello.bin", b"Hello");
+        let image = dir.join("program.img");
+        let name = hfs.make_floppy(&app, &image, &dir).unwrap();
+        assert_eq!(name, "Hello");
+        assert_eq!(std::fs::metadata(&image).unwrap().len(), FLOPPY_BYTES);
+        // Formatted, then mounted, copied to, unmounted: in that order
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        let calls: Vec<&str> = log
+            .lines()
+            .map(|l| l.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(calls, ["hformat", "hmount", "hcopy", "humount"]);
+        assert!(log.contains("hformat") && log.contains("-f -l Snow"));
+    }
+
+    #[test]
+    fn a_program_too_big_for_a_floppy_is_said() {
+        let dir = scratch("floppybig");
+        let hfs = fake_hfsutils(&dir, None);
+        let app = macbinary(&dir, "Big.bin", b"Big");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&app)
+            .unwrap()
+            .set_len(FLOPPY_BYTES)
+            .unwrap();
+        let image = dir.join("program.img");
+        let err = hfs.make_floppy(&app, &image, &dir).unwrap_err();
+        assert!(err.to_string().contains("800K floppy"), "{err}");
+        // Nothing made
+        assert!(!image.exists());
+    }
+
+    #[test]
+    fn a_floppy_isnt_made_over_a_file() {
+        let dir = scratch("floppyexists");
+        let hfs = fake_hfsutils(&dir, None);
+        let app = macbinary(&dir, "Hello.bin", b"Hello");
+        let image = dir.join("program.img");
+        std::fs::write(&image, "mine").unwrap();
+        assert!(hfs.make_floppy(&app, &image, &dir).is_err());
+        assert_eq!(std::fs::read_to_string(&image).unwrap(), "mine");
     }
 
     #[test]

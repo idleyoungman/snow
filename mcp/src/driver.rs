@@ -30,6 +30,29 @@ use crate::keys;
 /// (about every 80 ms, 2M cycles at 25 MHz)
 const POLL: u64 = 2_000_000;
 
+/// How long an application has to quit when asked to, and how often to look
+const QUIT_WAIT: u64 = 150_000_000;
+/// How long the Force Quit dialog takes to come up, at least
+const FORCE_QUIT_DIALOG: u64 = 60_000_000;
+/// Where its Force Quit button is, right of and above the centre of the
+/// screen
+const FORCE_QUIT_BUTTON: (u16, u16) = (104, 52);
+/// How long to wait for the launcher to ask for an event: it does when it
+/// takes a turn in the background, about every half second
+const LAUNCHER_WAIT: u64 = 60_000_000;
+const QUIT_POLL: u64 = 5_000_000;
+
+/// How the application that was running ended, for another to start
+#[derive(Debug, PartialEq, Eq)]
+pub enum Quit {
+    /// There was none: the launcher was waiting for a disk
+    AlreadyThere,
+    /// It quit when asked to
+    Quit,
+    /// It didn't, and was forced to
+    ForceQuit,
+}
+
 /// How long to wait for an application's next request for an event, to read
 /// what it shows, at least
 const REQUEST_WAIT: u64 = 50_000_000;
@@ -343,6 +366,113 @@ impl Driver {
                 return Err(Timeout(format!("not met after {budget} cycles: {condition}")).into());
             }
             self.run(poll)?;
+        }
+    }
+
+    // ---- Starting a program without a reboot
+
+    /// The name of the current process, if it has one
+    pub fn current_application(&mut self) -> Result<Option<String>> {
+        Ok(self.windows(None, 0)?.application)
+    }
+
+    /// Puts a floppy image in the internal drive, write-protected. This
+    /// counts as input, so that an application started from it has to wait
+    /// for input after it.
+    pub fn insert_floppy(&mut self, image: &Path) -> Result<()> {
+        self.input(EmulatorCommand::InsertFloppy(
+            0,
+            image.to_string_lossy().into_owned(),
+            true,
+        ))?;
+        self.run(POLL)
+    }
+
+    /// Whether `waiting` holds of the launcher's windows: its title says what
+    /// it is doing. Not the name of the current process: that is of whichever
+    /// process is executing, which the launcher is too when it takes its
+    /// turns in the background, and not of what is in front.
+    ///
+    /// A launcher that doesn't ask for an event isn't waiting: it isn't
+    /// running, or an application in front of it has it starved, as one that
+    /// is hung does, because background applications only run when the one in
+    /// front asks for an event.
+    fn launcher_is(&mut self, launcher: &str, waiting: &Condition) -> Result<bool> {
+        match self.windows(Some(launcher), LAUNCHER_WAIT) {
+            Ok(list) => Ok(waiting.holds(&list)),
+            Err(e) if e.downcast_ref::<Timeout>().is_some() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the launcher takes its turns: it asks for an event
+    pub fn launcher_answers(&mut self, launcher: &str) -> Result<bool> {
+        match self.windows(Some(launcher), LAUNCHER_WAIT) {
+            Ok(_) => Ok(true),
+            Err(e) if e.downcast_ref::<Timeout>().is_some() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Runs for up to `cycles` until the launcher is waiting for a disk
+    fn until_launcher_waits(
+        &mut self,
+        launcher: &str,
+        waiting: &Condition,
+        cycles: u64,
+    ) -> Result<bool> {
+        let start = self.cycles();
+        loop {
+            if self.launcher_is(launcher, waiting)? {
+                return Ok(true);
+            }
+            if self.cycles() - start >= cycles {
+                return Ok(false);
+            }
+            self.run(QUIT_POLL)?;
+        }
+    }
+
+    /// Gets the application that the launcher started to quit, so that the
+    /// launcher is waiting for a disk again: `waiting` is what its windows say
+    /// then. It asks the way a person does, with Command-Q, and if that isn't
+    /// enough, with Command-Option-Escape and the Force Quit button.
+    pub fn quit_launched(&mut self, launcher: &str, waiting: &Condition) -> Result<Quit> {
+        if self.launcher_is(launcher, waiting)? {
+            return Ok(Quit::AlreadyThere);
+        }
+        let (q, _) = keys::for_char('q').context("no key for q")?;
+        let command = keys::named("command").context("no command key")?;
+        self.key(q, &[command])?;
+        if self.until_launcher_waits(launcher, waiting, QUIT_WAIT)? {
+            return Ok(Quit::Quit);
+        }
+
+        // Command-Option-Escape: the Process Manager asks 'Force "X" to quit?'.
+        // That dialog is the system's, not a window of the application, so it
+        // can't be read like one, and it ignores the keyboard (Return, though
+        // Force Quit is its default button). It is centred on the screen,
+        // which puts its Force Quit button at a fixed distance from the
+        // centre: the one of System 7.5's dialog.
+        let escape = keys::named("escape").context("no escape key")?;
+        let option = keys::named("option").context("no option key")?;
+        self.key(escape, &[command, option])?;
+        self.run(FORCE_QUIT_DIALOG)?;
+        let (width, height) = self
+            .last_frame
+            .as_ref()
+            .map_or((640, 480), |f| (f.width, f.height));
+        self.click(
+            (width / 2).saturating_add(FORCE_QUIT_BUTTON.0),
+            (height / 2).saturating_sub(FORCE_QUIT_BUTTON.1),
+        )?;
+        if self.until_launcher_waits(launcher, waiting, QUIT_WAIT)? {
+            Ok(Quit::ForceQuit)
+        } else {
+            bail!(
+                "the application didn't quit with Command-Q or Force Quit, or {launcher} isn't \
+                 running to start the next"
+            )
         }
     }
 
