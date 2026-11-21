@@ -204,7 +204,16 @@ Checked live:
   in a `screenshot`. It never goes idle because `raytracer.c` never asks for an event: after
   drawing it loops on `while(!Button())`, which reads the mouse directly, so `wait_idle` has no
   request to count. For a program like that, use `run` for a fixed number of cycles and then
-  `screenshot`. Not tried: clicking to end it.
+  `screenshot`. Not tried: clicking to end it;
+- `Launcher.bin` launched from Startup Items, and `deploy` failed with "not idle after 3000000000
+  cycles". The error carried one window, "Retro68 Console" at `[5,45,635,475]`; its explanatory
+  text ("Insert a disk or hit any key to abort.") is in the `screenshot` only. A further
+  `wait_idle` for `Launcher` also failed after 500M cycles. Unlike `Raytracer`, its loop calls
+  `GetNextEvent(everyEvent, &e)` on every pass and so is seen asking, but it never reads as idle.
+  A guess, not checked: the loop ignores `updateEvt`, so the console window's update region is
+  never cleared and each request finds an update to handle. That would also explain the boot-time
+  alert under "What we've learned". `key` with `space` ended it (it quits on `keyDown`): the
+  Finder was then idle and in front.
 
 **Not checked:** an application built from our own source, as only Retro68's samples have been
 deployed; "Quit" in the sample; and the Startup Items launch of an application that wants a
@@ -213,8 +222,9 @@ leaves.
 
 Not done, in rough order of what a development loop would want next:
 - **A deploy that doesn't wait for idle.** A program that polls `Button()` or the keyboard
-  directly, as the `Raytracer` sample does, never asks for an event, so `deploy` reports a
-  failure although the program launched. An option to return the windows instead, or to run for a
+  directly, as the `Raytracer` sample does, never asks for an event, and one that ignores update
+  events, as `Launcher` seems to, never reads as idle. In both `deploy` reports a failure although
+  the program launched. An option to return the windows instead, or to run for a
   fixed number of cycles, would cover it.
 - **Getting results out.** A program that writes a file (as the mac-tests testers do) leaves it
   in the run folder's disk image, which the guest caches until a shutdown or a flush. Reading it
