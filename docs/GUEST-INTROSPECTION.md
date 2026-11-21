@@ -91,8 +91,11 @@ guest is paused between calls. Register it with Claude Code:
 
 ```
 cargo build --release -p snow-mcp
-claude mcp add snow -- /path/to/snow/target/release/snow-mcp
+claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin \
+  -- /path/to/snow/target/release/snow-mcp
 ```
+
+`SNOW_MCP_HFSUTILS` is only for `deploy`: see [The deploy loop](#the-deploy-loop).
 
 | Tool | What |
 |---|---|
@@ -167,13 +170,26 @@ carries its source: copy `Retro68/hfsutils` to a new folder, `./configure --pref
 use the programs `hformat`, `hmount`, `hcopy`, `hls`, `humount` from it. Here it is in
 `~/snow/quadra700/tools/hfsutils/bin`.
 
-Checked live: SimpleText, extracted from the test disk with `hcopy -m` as a MacBinary, was
-deployed to a new run folder, started by the Finder, and read as an application with a window
-"untitled 1"; a second deploy made a second folder; the base images were as they were. **Not
-checked:** a program built by Retro68, as it isn't built here yet. Its output is a MacBinary like
-this one, but a Retro68 application is a different program, so the first real one may show
+Details that matter:
+- **The name is the one in the MacBinary header**, decoded as MacRoman, which is what the guest
+  calls the application (`CurApName`), so `wait_idle` and `state` can name it. hfsutils prints
+  names as MacRoman bytes, and they are decoded alike to check the copy: a name with `™` or `ƒ` in
+  it would not match otherwise, and the deploy would time out.
+- It fails, before copying, if the folder has an item of that name already.
+- The disk copy is writable by its owner only, as `chmod u+w` does.
+
+Checked live:
+- SimpleText, extracted from the test disk with `hcopy -m` as a MacBinary, was deployed to a new
+  run folder, started by the Finder, and read as an application with a window "untitled 1";
+- `StuffIt Expander™`, whose name isn't ASCII, deployed and went idle. With the name decoded as
+  UTF-8 lossily, as before, the same deploy timed out;
+- a second deploy made a second folder, and the base images were as they were.
+
+**Not checked:** a program built by Retro68, as it isn't built here yet. Its output is a MacBinary
+like these, but a Retro68 application is a different program, so the first real one may show
 what's missing (memory partition, 68020 code, the Startup Items launch of an application that
-wants a document).
+wants a document). `cargo test` makes folders in `snow-mcp-tests` in the temporary directory,
+which it leaves.
 
 Not done, in rough order of what a development loop would want next:
 - **Getting results out.** A program that writes a file (as the mac-tests testers do) leaves it

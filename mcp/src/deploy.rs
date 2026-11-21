@@ -10,11 +10,13 @@
 //! Nothing here deletes or overwrites: a run folder is new, and its disk is a
 //! copy of the base.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, bail};
+use snow_core::util::mac::macroman_to_utf8;
 
 /// Where the Finder looks for what to start at boot, since System 7
 pub const STARTUP_ITEMS: &str = ":System Folder:Startup Items";
@@ -45,7 +47,8 @@ impl Hfsutils {
         command
     }
 
-    fn run(&self, program: &str, home: &Path, args: &[&std::ffi::OsStr]) -> Result<String> {
+    /// Runs a program and returns what it printed, as the bytes it is
+    fn run(&self, program: &str, home: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
         let output = self
             .command(program, home)
             .args(args)
@@ -57,17 +60,23 @@ impl Hfsutils {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
     }
 
-    /// The names in a folder of the mounted volume, one to a line
+    /// The names in a folder of the mounted volume, one to a line. hfsutils
+    /// prints them as the bytes they are on the volume, MacRoman.
     fn list(&self, home: &Path, folder: &str) -> Result<Vec<String>> {
         let out = self.run("hls", home, &["-1".as_ref(), folder.as_ref()])?;
-        Ok(out.lines().map(str::to_owned).collect())
+        Ok(out
+            .split(|&b| b == b'\n')
+            .filter(|name| !name.is_empty())
+            .map(macroman_to_utf8)
+            .collect())
     }
 
-    /// Copies a MacBinary file into `folder` of the disk image, which keeps
-    /// the name inside it, and returns the names that are new there.
+    /// Copies a MacBinary file into `folder` of the disk image, where it has
+    /// the name that the file says it has, and returns that name. Fails if the
+    /// folder has an item of that name already, or hasn't after the copy.
     ///
     /// `home` is a folder to keep hfsutils' state in.
     pub fn install(
@@ -76,26 +85,48 @@ impl Hfsutils {
         macbinary: &Path,
         folder: &str,
         home: &Path,
-    ) -> Result<Vec<String>> {
+    ) -> Result<String> {
+        let name = macbinary_name(macbinary)?;
         self.run("hmount", home, &[disk.as_os_str()])?;
-        let result: Result<Vec<String>> = (|| {
+        let result: Result<()> = (|| {
             let before = self.list(home, folder).with_context(|| {
                 format!("no folder {folder} on the disk: System 6 has no Startup Items")
             })?;
+            if before.contains(&name) {
+                bail!("{folder} has an item named {name:?} already");
+            }
             self.run(
                 "hcopy",
                 home,
                 &["-m".as_ref(), macbinary.as_os_str(), folder.as_ref()],
             )?;
-            let after = self.list(home, folder)?;
-            Ok(after.into_iter().filter(|n| !before.contains(n)).collect())
+            if !self.list(home, folder)?.contains(&name) {
+                bail!("{name:?} isn't in {folder} after copying it there");
+            }
+            Ok(())
         })();
         // Whatever happened, the volume isn't to stay mounted
         let unmounted = self.run("humount", home, &[]);
-        let names = result?;
+        result?;
         unmounted?;
-        Ok(names)
+        Ok(name)
     }
+}
+
+/// The name of the file in a MacBinary file: a length byte at offset 1, and
+/// the name, in MacRoman, after it. It is the name of the application once it
+/// runs.
+pub fn macbinary_name(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut header = [0u8; 128];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .with_context(|| format!("reading the MacBinary header of {path:?}"))?;
+    let len = usize::from(header[1]);
+    if header[0] != 0 || len == 0 || len > 63 {
+        bail!("{path:?} isn't MacBinary: build the application as .bin");
+    }
+    Ok(macroman_to_utf8(&header[2..2 + len]))
 }
 
 /// A new folder `<label>-<time>-<process>-<n>` in `runs`, which is made if it
@@ -139,9 +170,10 @@ pub fn copy_new(from: &Path, to: &Path) -> Result<()> {
     if !cloned {
         std::fs::copy(from, to).with_context(|| format!("copying {from:?} to {to:?}"))?;
     }
-    // The copy of a read-only base is to be written to
+    // The copy of a read-only base is to be written to, by its owner (as
+    // `chmod u+w`: set_readonly(false) would let everyone write)
     let mut permissions = std::fs::metadata(to)?.permissions();
-    permissions.set_readonly(false);
+    permissions.set_mode(permissions.mode() | 0o200);
     std::fs::set_permissions(to, permissions)?;
     Ok(())
 }
@@ -181,32 +213,39 @@ pub fn deploy(
         }
         None => None,
     };
-    let names = hfs.install(&disk, macbinary, folder, &run_dir)?;
-    let [application] = names.as_slice() else {
-        bail!(
-            "expected one new item in {folder}, found {names:?}: the base disk may have one of that name already"
-        );
-    };
+    let application = hfs.install(&disk, macbinary, folder, &run_dir)?;
     Ok(Deployed {
         run_dir,
         disk,
         pram,
-        application: application.clone(),
+        application,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A new folder to work in
     fn scratch(name: &str) -> PathBuf {
         new_run_dir(&std::env::temp_dir().join("snow-mcp-tests"), name).unwrap()
     }
 
-    /// An hfsutils that keeps the volume's folder in a file and logs its calls
+    /// A MacBinary file of a file with this name, in MacRoman
+    fn macbinary(dir: &Path, file: &str, name: &[u8]) -> PathBuf {
+        let mut header = vec![0u8; 128];
+        header[1] = name.len() as u8;
+        header[2..2 + name.len()].copy_from_slice(name);
+        let path = dir.join(file);
+        std::fs::write(&path, header).unwrap();
+        path
+    }
+
+    /// An hfsutils that keeps the volume's folder in a file, one name to a
+    /// line, and logs its calls. Its hcopy adds the name in the file's header,
+    /// as the real one does.
     fn fake_hfsutils(dir: &Path, fail: Option<&str>) -> Hfsutils {
+        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let volume = dir.join("volume");
@@ -230,10 +269,16 @@ mod tests {
         };
         script("hmount", failing("hmount", "exit 0"));
         script("hls", failing("hls", &format!("cat {volume:?}")));
-        // hcopy -m <file> <folder>: the item's name is the file's name
         script(
             "hcopy",
-            failing("hcopy", &format!("basename \"$2\" .bin >> {volume:?}")),
+            failing(
+                "hcopy",
+                &format!(
+                    "n=$(od -An -tu1 -j1 -N1 \"$2\" | tr -d ' ')\n\
+                     dd if=\"$2\" bs=1 skip=2 count=$n 2>/dev/null >> {volume:?}\n\
+                     echo >> {volume:?}"
+                ),
+            ),
         );
         script("humount", failing("humount", "exit 0"));
         Hfsutils::in_dir(bin)
@@ -259,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn copies_never_overwrite_and_are_writable() {
+    fn copies_never_overwrite_and_only_the_owner_can_write() {
         let dir = scratch("copy");
         let base = dir.join("base.img");
         std::fs::write(&base, "disk").unwrap();
@@ -267,22 +312,43 @@ mod tests {
         let copy = dir.join("copy.img");
         copy_new(&base, &copy).unwrap();
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "disk");
-        assert!(!std::fs::metadata(&copy).unwrap().permissions().readonly());
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_ne!(mode & 0o200, 0, "the owner can write: {mode:o}");
+        assert_eq!(mode & 0o022, 0, "nobody else can: {mode:o}");
         assert!(copy_new(&base, &copy).is_err());
         // The base is as it was
-        assert!(std::fs::metadata(&base).unwrap().permissions().readonly());
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o222,
+            0
+        );
     }
 
     #[test]
-    fn installs_and_names_what_is_new() {
+    fn the_name_is_in_the_header_in_macroman() {
+        let dir = scratch("header");
+        let app = macbinary(&dir, "x.bin", b"StuffIt Expander\xAA");
+        assert_eq!(macbinary_name(&app).unwrap(), "StuffIt Expander™");
+        let junk = dir.join("junk.bin");
+        std::fs::write(&junk, vec![0xFFu8; 200]).unwrap();
+        assert!(
+            macbinary_name(&junk)
+                .unwrap_err()
+                .to_string()
+                .contains("isn't MacBinary")
+        );
+        std::fs::write(&junk, "short").unwrap();
+        assert!(macbinary_name(&junk).is_err());
+    }
+
+    #[test]
+    fn installs_and_returns_the_name() {
         let dir = scratch("install");
         let hfs = fake_hfsutils(&dir, None);
-        let app = dir.join("Cool App.bin");
-        std::fs::write(&app, "").unwrap();
-        let names = hfs
+        let app = macbinary(&dir, "file-name-doesnt-matter.bin", b"Cool App");
+        let name = hfs
             .install(Path::new("disk.img"), &app, STARTUP_ITEMS, &dir)
             .unwrap();
-        assert_eq!(names, vec!["Cool App"]);
+        assert_eq!(name, "Cool App");
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         let calls: Vec<&str> = log.lines().map(|l| l.split(' ').next().unwrap()).collect();
         assert_eq!(calls, ["hmount", "hls", "hcopy", "hls", "humount"]);
@@ -295,11 +361,23 @@ mod tests {
     }
 
     #[test]
+    fn a_macroman_name_matches_what_hls_prints() {
+        let dir = scratch("macroman");
+        let hfs = fake_hfsutils(&dir, None);
+        let app = macbinary(&dir, "e.bin", b"StuffIt Expander\xAA");
+        // hls prints the byte \xAA, not the character: the names have to be decoded alike
+        assert_eq!(
+            hfs.install(Path::new("d"), &app, STARTUP_ITEMS, &dir)
+                .unwrap(),
+            "StuffIt Expander™"
+        );
+    }
+
+    #[test]
     fn unmounts_after_a_failure() {
         let dir = scratch("failure");
         let hfs = fake_hfsutils(&dir, Some("hcopy"));
-        let app = dir.join("A.bin");
-        std::fs::write(&app, "").unwrap();
+        let app = macbinary(&dir, "A.bin", b"A");
         let err = hfs
             .install(Path::new("disk.img"), &app, STARTUP_ITEMS, &dir)
             .unwrap_err();
@@ -315,10 +393,29 @@ mod tests {
     #[test]
     fn a_missing_hfsutils_says_so() {
         let dir = scratch("missing");
+        let app = macbinary(&dir, "A.bin", b"A");
         let err = Hfsutils::in_dir(dir.join("nowhere"))
-            .install(Path::new("d"), Path::new("a"), STARTUP_ITEMS, &dir)
+            .install(Path::new("d"), &app, STARTUP_ITEMS, &dir)
             .unwrap_err();
         assert!(err.to_string().contains("hfsutils"), "{err}");
+    }
+
+    #[test]
+    fn an_item_of_that_name_is_there_already() {
+        let dir = scratch("same");
+        let hfs = fake_hfsutils(&dir, None);
+        let app = macbinary(&dir, "Existing.bin", b"Existing");
+        let err = hfs
+            .install(Path::new("d"), &app, STARTUP_ITEMS, &dir)
+            .unwrap_err();
+        assert!(err.to_string().contains("already"), "{err}");
+        // Nothing was copied, and the volume is unmounted
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(!log.contains("hcopy"));
+        assert!(
+            log.trim_end()
+                .ends_with(&format!("humount {}", dir.display()))
+        );
     }
 
     #[test]
@@ -329,8 +426,7 @@ mod tests {
         std::fs::write(&base, "disk").unwrap();
         let pram = dir.join("base.pram");
         std::fs::write(&pram, "pram").unwrap();
-        let app = dir.join("Hello.bin");
-        std::fs::write(&app, "").unwrap();
+        let app = macbinary(&dir, "Hello.bin", b"Hello");
         let d = deploy(
             &hfs,
             &dir.join("runs"),
@@ -363,28 +459,5 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("build"), "{err}");
-    }
-
-    #[test]
-    fn nothing_new_is_an_error() {
-        let dir = scratch("same");
-        let hfs = fake_hfsutils(&dir, None);
-        let base = dir.join("base.img");
-        std::fs::write(&base, "disk").unwrap();
-        let app = dir.join("Existing.bin");
-        std::fs::write(&app, "").unwrap();
-        // The fake appends a name that's there already: nothing is new
-        std::fs::write(dir.join("volume"), "Existing\nExisting\n").unwrap();
-        let err = deploy(
-            &hfs,
-            &dir.join("runs"),
-            "t",
-            &base,
-            None,
-            &app,
-            STARTUP_ITEMS,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("expected one new item"), "{err}");
     }
 }
