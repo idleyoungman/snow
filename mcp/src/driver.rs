@@ -1,0 +1,803 @@
+//! Drives a Mac in Snow the way a person would, from outside it: input goes in
+//! as mouse and keyboard events, and what the guest shows is read from its
+//! memory as the Toolbox's data structures.
+//!
+//! The emulator is single-threaded and only runs while the driver steps it, so
+//! the guest is paused between calls.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow, bail};
+use snow_core::emulator::Emulator;
+use snow_core::emulator::comm::{
+    EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver, EmulatorSpeed,
+    EventWaits, GuestRead,
+};
+use snow_core::keymap::{KeyEvent, Keymap};
+use snow_core::mac::MacModel;
+use snow_core::renderer::DisplayBuffer;
+use snow_core::tickable::Tickable;
+use snow_core::util::mac::{Menu, MenuBar, Rect, Window, WindowList};
+
+use crate::keys;
+
+/// Cycles for the guest to see input before the next: the cursor only moves,
+/// and a key only goes down, at the guest's next poll of the ADB devices
+/// (about every 80 ms, 2M cycles at 25 MHz)
+const POLL: u64 = 2_000_000;
+
+/// Reads that find the Toolbox mid-change are retried this often, with a
+/// little run between
+const READ_ATTEMPTS: u32 = 50;
+
+/// A wait that ran out of cycles. What happened is in the message; the state
+/// of the guest is for the caller to read.
+#[derive(Debug)]
+pub struct Timeout(pub String);
+
+impl fmt::Display for Timeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Timeout {}
+
+/// What to boot
+pub struct BootConfig {
+    pub rom: PathBuf,
+    /// Hard disk images, at SCSI IDs 0 and up
+    pub disks: Vec<PathBuf>,
+    /// Where PRAM is kept; none for a fresh one that isn't saved
+    pub pram: Option<PathBuf>,
+    pub ram_mb: usize,
+}
+
+/// The latest answer to each kind of read, `Some(None)` if the guest couldn't
+/// be read. Events are taken off the channel at every step, so it doesn't fill
+/// up, and a read starts from an empty slot, so it never gets an old answer.
+#[derive(Default)]
+struct Answers {
+    window_list: Option<Option<WindowList>>,
+    menu_bar: Option<Option<MenuBar>>,
+    event_waits: Option<Option<EventWaits>>,
+}
+
+/// A picture of the guest's screen
+struct Frame {
+    width: u16,
+    height: u16,
+    rgba: Vec<u8>,
+}
+
+/// How an application's wait for input ended
+#[derive(Debug)]
+pub struct Idle {
+    pub application: String,
+    /// Cycles since the last input
+    pub after_input: u64,
+    /// Requests for events the application has made in all
+    pub requests: u64,
+}
+
+pub struct Driver {
+    emu: Emulator,
+    cmd: EmulatorCommandSender,
+    events: EmulatorEventReceiver,
+    frames: Arc<Mutex<Option<DisplayBuffer>>>,
+    last_frame: Option<Frame>,
+    answers: Answers,
+    /// The cycle of the last input
+    last_input: u64,
+    pub model: MacModel,
+}
+
+impl Driver {
+    /// Starts the emulator, running, with the guest's requests for events
+    /// tracked
+    pub fn boot(config: &BootConfig) -> Result<Self> {
+        let rom =
+            std::fs::read(&config.rom).with_context(|| format!("reading {:?}", config.rom))?;
+        let model = MacModel::detect_from_rom(&rom).context("not a known Mac ROM")?;
+        let (mut emu, frames) = Emulator::new_with_extra(
+            &rom,
+            &[],
+            model,
+            None,
+            snow_core::emulator::MouseMode::default(),
+            Some(config.ram_mb * 1024 * 1024),
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )?;
+        if let Some(pram) = &config.pram {
+            emu.persist_pram(pram);
+        }
+        let cmd = emu.create_cmd_sender();
+        let events = emu.create_event_recv();
+        for (id, disk) in config.disks.iter().enumerate() {
+            cmd.send(EmulatorCommand::ScsiAttachHdd(id, disk.clone()))?;
+        }
+        cmd.send(EmulatorCommand::SetEventWaitTracking(true))?;
+        cmd.send(EmulatorCommand::Run)?;
+        cmd.send(EmulatorCommand::SetSpeed(EmulatorSpeed::Uncapped))?;
+        Ok(Self {
+            emu,
+            cmd,
+            events,
+            frames,
+            last_frame: None,
+            answers: Answers::default(),
+            last_input: 0,
+            model,
+        })
+    }
+
+    /// The emulated machine's cycle count
+    pub fn cycles(&self) -> u64 {
+        self.emu.get_cycles()
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.emu.tick(1, ())?;
+        if let Some(frame) = self.frames.lock().unwrap().take() {
+            self.last_frame = Some(Frame {
+                width: frame.width(),
+                height: frame.height(),
+                rgba: frame.into_inner(),
+            });
+        }
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                EmulatorEvent::WindowList(list) => self.answers.window_list = Some(list),
+                EmulatorEvent::MenuBar(bar) => self.answers.menu_bar = Some(bar),
+                EmulatorEvent::EventWaits(waits) => self.answers.event_waits = Some(waits),
+                EmulatorEvent::UserMessage(kind, message) => {
+                    log::warn!("emulator ({kind:?}): {message}");
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the guest for `cycles`
+    pub fn run(&mut self, cycles: u64) -> Result<()> {
+        let end = self.cycles() + cycles;
+        while self.cycles() < end {
+            self.tick()?;
+        }
+        Ok(())
+    }
+
+    fn input(&mut self, cmd: EmulatorCommand) -> Result<()> {
+        self.cmd.send(cmd)?;
+        self.tick()?;
+        self.last_input = self.cycles();
+        Ok(())
+    }
+
+    // ---- Reading the guest
+
+    /// Reads the guest with `what` and returns the answer taken by `take`,
+    /// retrying while the Toolbox is mid-change.
+    ///
+    /// Without an `application`, it is read at once, and so is of whichever
+    /// process is current. With one, it is read when that application next asks
+    /// for an event, within `budget` cycles; then the read is cancelled, so
+    /// that it can't answer a later one.
+    fn read<T>(
+        &mut self,
+        what: GuestRead,
+        application: Option<&str>,
+        budget: u64,
+        take: fn(&mut Answers) -> &mut Option<Option<T>>,
+    ) -> Result<T> {
+        let start = self.cycles();
+        for _ in 0..READ_ATTEMPTS {
+            *take(&mut self.answers) = None;
+            self.cmd.send(match application {
+                None => match what {
+                    GuestRead::WindowList => EmulatorCommand::ReadWindowList,
+                    GuestRead::MenuBar => EmulatorCommand::ReadMenuBar,
+                },
+                Some(application) => EmulatorCommand::ReadAtNextRequest {
+                    application: application.to_string(),
+                    what,
+                },
+            })?;
+            let answer = loop {
+                self.tick()?;
+                if let Some(answer) = take(&mut self.answers).take() {
+                    break answer;
+                }
+                if self.cycles() - start > budget {
+                    self.cmd.send(EmulatorCommand::CancelPendingReads)?;
+                    self.tick()?;
+                    *take(&mut self.answers) = None;
+                    return Err(Timeout(format!(
+                        "{} asked for no event in {budget} cycles",
+                        application.unwrap_or("the guest")
+                    ))
+                    .into());
+                }
+            };
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            self.run(1_000_000)?;
+        }
+        bail!("the guest's structures didn't hold together in {READ_ATTEMPTS} reads")
+    }
+
+    /// The windows of the current application, or of `application` as it is
+    /// when it next asks for an event
+    pub fn windows(&mut self, application: Option<&str>, budget: u64) -> Result<WindowList> {
+        self.read(GuestRead::WindowList, application, budget, |a| {
+            &mut a.window_list
+        })
+    }
+
+    /// The menu bar, as for [`Self::windows`]. A menu that is pulled down is
+    /// only seen when read at once.
+    pub fn menu_bar(&mut self, application: Option<&str>, budget: u64) -> Result<MenuBar> {
+        self.read(GuestRead::MenuBar, application, budget, |a| &mut a.menu_bar)
+    }
+
+    fn event_waits(&mut self) -> Result<EventWaits> {
+        self.answers.event_waits = None;
+        self.cmd.send(EmulatorCommand::ReadEventWaits)?;
+        loop {
+            self.tick()?;
+            if let Some(waits) = self.answers.event_waits.take() {
+                return waits.context("the guest's requests for events aren't tracked");
+            }
+        }
+    }
+
+    /// Runs until the application has asked for events for `settle` cycles
+    /// without finding any to handle since the last input, within `budget`
+    /// cycles. By default it is the application that asked last.
+    ///
+    /// `settle` has to be longer than the longest time the application takes
+    /// between two requests: 2M cycles after a click or a key, and 20M after
+    /// boot, as the Finder starts up in chunks.
+    pub fn until_idle(
+        &mut self,
+        settle: u64,
+        budget: u64,
+        application: Option<&str>,
+    ) -> Result<Idle> {
+        let start = self.cycles();
+        loop {
+            let now = self.cycles();
+            let waits = self.event_waits()?;
+            if let Some(name) = application.or(waits.last_application.as_deref()) {
+                if waits.is_idle(name, now, self.last_input, settle) {
+                    return Ok(Idle {
+                        application: name.to_string(),
+                        after_input: now - self.last_input,
+                        requests: waits.applications[name].count,
+                    });
+                }
+            }
+            if now - start >= budget {
+                return Err(Timeout(format!(
+                    "{} not idle after {budget} cycles",
+                    application
+                        .or(waits.last_application.as_deref())
+                        .unwrap_or("no application")
+                ))
+                .into());
+            }
+            self.run(settle / 4)?;
+        }
+    }
+
+    // ---- Input
+
+    /// Moves the mouse to the global point (x, y)
+    pub fn move_mouse(&mut self, x: u16, y: u16) -> Result<()> {
+        self.input(EmulatorCommand::MouseUpdateAbsolute { x, y })?;
+        self.run(POLL)
+    }
+
+    /// Presses or releases the mouse button
+    pub fn mouse_button(&mut self, down: bool) -> Result<()> {
+        self.input(EmulatorCommand::MouseUpdateRelative {
+            relx: 0,
+            rely: 0,
+            btn: Some(down),
+        })?;
+        self.run(POLL)
+    }
+
+    pub fn click(&mut self, x: u16, y: u16) -> Result<()> {
+        self.move_mouse(x, y)?;
+        self.mouse_button(true)?;
+        self.mouse_button(false)
+    }
+
+    pub fn double_click(&mut self, x: u16, y: u16) -> Result<()> {
+        self.click(x, y)?;
+        self.click(x, y)
+    }
+
+    fn key_event(&mut self, scancode: u8, down: bool) -> Result<()> {
+        let key = if down {
+            KeyEvent::KeyDown(scancode, Keymap::Universal)
+        } else {
+            KeyEvent::KeyUp(scancode, Keymap::Universal)
+        };
+        self.input(EmulatorCommand::KeyEvent(key))?;
+        self.run(POLL)
+    }
+
+    /// Presses and releases a key, with the `held` keys down meanwhile
+    pub fn key(&mut self, scancode: u8, held: &[u8]) -> Result<()> {
+        for &h in held {
+            self.key_event(h, true)?;
+        }
+        self.key_event(scancode, true)?;
+        self.key_event(scancode, false)?;
+        for &h in held.iter().rev() {
+            self.key_event(h, false)?;
+        }
+        Ok(())
+    }
+
+    /// Types text on a US keyboard
+    pub fn type_text(&mut self, text: &str) -> Result<()> {
+        for c in text.chars() {
+            let (scancode, shift) =
+                keys::for_char(c).with_context(|| format!("no key types {c:?}"))?;
+            self.key(scancode, if shift { &[keys::SHIFT] } else { &[] })?;
+        }
+        Ok(())
+    }
+
+    /// Chooses an item of a menu with the mouse. The menu is "apple" for the
+    /// Apple menu, and the item's text is matched without trailing spaces.
+    pub fn choose_menu(&mut self, title: &str, item: &str) -> Result<()> {
+        const BUDGET: u64 = 500_000_000;
+        let bar = self.menu_bar(None, BUDGET)?;
+        let menu = find_menu(&bar, title)?;
+        self.move_mouse_to(menu.title_bounds)?;
+        self.mouse_button(true)?;
+        let result = self.pick_item(title, item);
+        // Whatever happened, don't leave the button down
+        let released = self.mouse_button(false);
+        result?;
+        released
+    }
+
+    /// With the button down on the title of a menu, moves to one of its items
+    fn pick_item(&mut self, title: &str, item: &str) -> Result<()> {
+        let menu = self
+            .until_menu(title, "to pull down", |m| m.open.is_some())?
+            .1;
+        let number = find_item_number(&menu, item).with_context(|| {
+            format!("no item {item} in {title}; it has {:?}", item_texts(&menu))
+        })?;
+        let target = &menu.items[number as usize - 1];
+        if !menu.enabled || !target.enabled {
+            bail!("{title}/{item} is disabled");
+        }
+        let open = menu.open.context("the menu isn't open")?;
+        match target.bounds {
+            Some(bounds) => self.move_mouse_to(bounds)?,
+            None => self.walk_to_item(title, number, open)?,
+        }
+        self.until_menu(title, "to highlight the item", |m| {
+            m.items.iter().any(|i| i.number == number && i.highlighted)
+        })?;
+        Ok(())
+    }
+
+    /// Items of different heights have no known position: walk down the menu
+    /// until the item is under the mouse
+    fn walk_to_item(&mut self, title: &str, number: i16, open: Rect) -> Result<()> {
+        let x = ((i32::from(open.left) + i32::from(open.right)) / 2) as u16;
+        let mut y = open.top + 1;
+        loop {
+            self.input(EmulatorCommand::MouseUpdateAbsolute { x, y: y as u16 })?;
+            self.run(1_000_000)?;
+            let Ok(bar) = self.menu_bar(None, 10_000_000) else {
+                continue;
+            };
+            let Ok(menu) = find_menu(&bar, title) else {
+                continue;
+            };
+            match menu.items.iter().find(|i| i.highlighted) {
+                Some(i) if i.number == number => return Ok(()),
+                Some(i) if i.number < number => {
+                    y = i.bounds.map_or(y + 2, |b| b.bottom.max(y + 1));
+                }
+                _ => y += 2,
+            }
+            if y >= open.bottom {
+                bail!("item {number} not found walking down {title}");
+            }
+        }
+    }
+
+    /// Runs until `done` holds for the menu `title`, checking every 1M
+    /// cycles; returns the menu bar and the menu
+    fn until_menu(
+        &mut self,
+        title: &str,
+        what: &str,
+        done: impl Fn(&Menu) -> bool,
+    ) -> Result<(MenuBar, Menu)> {
+        let start = self.cycles();
+        loop {
+            // A read that fails is the Menu Manager mid-change: look again
+            if let Ok(bar) = self.menu_bar(None, 10_000_000) {
+                if let Ok(menu) = find_menu(&bar, title) {
+                    if done(menu) {
+                        let menu = menu.clone();
+                        return Ok((bar, menu));
+                    }
+                }
+            }
+            if self.cycles() - start > 500_000_000 {
+                return Err(Timeout(format!("{title} menu didn't get {what}")).into());
+            }
+            self.run(1_000_000)?;
+        }
+    }
+
+    fn move_mouse_to(&mut self, r: Rect) -> Result<()> {
+        let (x, y) = center(r);
+        self.move_mouse(x, y)
+    }
+
+    /// Clicks in the middle of an item of a window: see [`find_item`]
+    pub fn click_item(&mut self, window: Option<&str>, item: &str) -> Result<()> {
+        let list = self.windows(None, 500_000_000)?;
+        let r = find_item(&list, window, item)?;
+        let (x, y) = center(r);
+        self.click(x, y)
+    }
+
+    // ---- Seeing
+
+    /// The screen as a PNG
+    pub fn screenshot(&self) -> Result<Vec<u8>> {
+        let frame = self.last_frame.as_ref().context("no frame yet")?;
+        let mut out = vec![];
+        let mut enc = png::Encoder::new(&mut out, frame.width.into(), frame.height.into());
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&frame.rgba)?;
+        Ok(out)
+    }
+}
+
+/// The middle of a rectangle, as a global point
+fn center(r: Rect) -> (u16, u16) {
+    let x = (i32::from(r.left) + i32::from(r.right)) / 2;
+    let y = (i32::from(r.top) + i32::from(r.bottom)) / 2;
+    (x.max(0) as u16, y.max(0) as u16)
+}
+
+fn find_menu<'a>(bar: &'a MenuBar, title: &str) -> Result<&'a Menu> {
+    bar.menus
+        .iter()
+        .find(|m| match m.title.as_deref() {
+            Some("\u{F8FF}") => title.eq_ignore_ascii_case("apple"),
+            t => t == Some(title),
+        })
+        .ok_or_else(|| {
+            let titles: Vec<_> = bar
+                .menus
+                .iter()
+                .filter_map(|m| m.title.as_deref())
+                .collect();
+            anyhow!("no menu {title}; the menus are {titles:?}")
+        })
+}
+
+/// System 7.5's Apple menu starts the text of items that have an icon with two
+/// NULs
+fn clean_text(text: &str) -> &str {
+    text.trim_start_matches('\0').trim_end()
+}
+
+fn find_item_number(menu: &Menu, item: &str) -> Option<i16> {
+    menu.items
+        .iter()
+        .find(|i| clean_text(&i.text) == item)
+        .map(|i| i.number)
+}
+
+fn item_texts(menu: &Menu) -> Vec<&str> {
+    menu.items.iter().map(|i| clean_text(&i.text)).collect()
+}
+
+/// Where an item of a window is, in global coordinates. `item` is the title of
+/// a control, the text of a dialog item, or `#<number>` for a dialog item by
+/// its number, matched ignoring case; `window` is the title of a window, or
+/// none for the frontmost visible one that has the item.
+///
+/// It is an error for the item to be missing, or for the window to have
+/// several of it at different places.
+pub fn find_item(list: &WindowList, window: Option<&str>, item: &str) -> Result<Rect> {
+    let number = item.strip_prefix('#').and_then(|n| n.parse::<i16>().ok());
+    let matches = |text: &str| clean_text(text).eq_ignore_ascii_case(item.trim());
+    let mut candidates = list
+        .windows
+        .iter()
+        .filter(|w| w.visible)
+        .filter(|w| window.is_none_or(|t| clean_text(&w.title).eq_ignore_ascii_case(t.trim())));
+    let (win, found) = candidates
+        .find_map(|w| {
+            let found = items_of(w, number, &matches);
+            (!found.is_empty()).then_some((w, found))
+        })
+        .ok_or_else(|| anyhow!("no item {item} in {}", describe(list, window)))?;
+    if found.windows(2).any(|pair| pair[0] != pair[1]) {
+        bail!("{item} is in {} places in {:?}", found.len(), win.title);
+    }
+    Ok(found[0])
+}
+
+/// The bounds of what is `number` or matches `matches` in a window
+fn items_of(w: &Window, number: Option<i16>, matches: &impl Fn(&str) -> bool) -> Vec<Rect> {
+    let mut found = vec![];
+    if number.is_none() {
+        found.extend(
+            w.controls
+                .iter()
+                .filter(|c| c.visible && matches(&c.title))
+                .map(|c| c.bounds),
+        );
+    }
+    if let Some(dialog) = &w.dialog {
+        found.extend(dialog.items.iter().filter_map(|i| {
+            let hit = match number {
+                Some(n) => i.number == n,
+                None => i.text.as_deref().is_some_and(matches),
+            };
+            hit.then_some(i.bounds)
+        }));
+    }
+    found
+}
+
+fn describe(list: &WindowList, window: Option<&str>) -> String {
+    match window {
+        Some(title) => format!("the window {title:?}"),
+        None => format!(
+            "the {} visible windows",
+            list.windows.iter().filter(|w| w.visible).count()
+        ),
+    }
+}
+
+/// Where a PRAM or disk path is: refuses the pristine copies, which are never
+/// to be booted or written to
+pub fn check_not_base(path: &Path) -> Result<()> {
+    if path.components().any(|c| c.as_os_str() == "base") {
+        bail!("{path:?} is under a base/ folder, which is for pristine images: boot a copy");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snow_core::util::mac::{
+        Control, ControlHilite, Dialog, DialogItem, DialogItemKind, MenuItem, WindowKind,
+    };
+
+    const fn rect(left: i16, top: i16, right: i16, bottom: i16) -> Rect {
+        Rect {
+            top,
+            left,
+            bottom,
+            right,
+        }
+    }
+
+    fn control(title: &str, bounds: Rect) -> Control {
+        Control {
+            handle: 0,
+            title: title.to_string(),
+            bounds,
+            visible: true,
+            hilite: ControlHilite::Active,
+            value: 0,
+            min: 0,
+            max: 1,
+            ref_con: 0,
+        }
+    }
+
+    fn window(
+        title: &str,
+        visible: bool,
+        controls: Vec<Control>,
+        dialog: Option<Dialog>,
+    ) -> Window {
+        Window {
+            ptr: 0,
+            title: title.to_string(),
+            kind: WindowKind::Application,
+            visible,
+            hilited: false,
+            has_close_box: false,
+            structure: None,
+            content: None,
+            ref_con: 0,
+            controls,
+            dialog,
+        }
+    }
+
+    fn text_item(number: i16, text: &str, bounds: Rect) -> DialogItem {
+        DialogItem {
+            number,
+            kind: DialogItemKind::StaticText,
+            enabled: false,
+            bounds,
+            text: Some(text.to_string()),
+            control: None,
+        }
+    }
+
+    fn list() -> WindowList {
+        WindowList {
+            application: Some("App".to_string()),
+            windows: vec![
+                window(
+                    "Alert",
+                    true,
+                    vec![control("OK", rect(100, 100, 160, 120))],
+                    Some(Dialog {
+                        items: vec![text_item(3, "Shut down?", rect(10, 10, 90, 30))],
+                        edit_field: None,
+                        default_item: 1,
+                    }),
+                ),
+                window(
+                    "Hidden",
+                    false,
+                    vec![control("OK", rect(0, 0, 10, 10))],
+                    None,
+                ),
+                window(
+                    "Back",
+                    true,
+                    vec![
+                        control("Cancel", rect(200, 100, 260, 120)),
+                        control("OK", rect(300, 0, 310, 10)),
+                    ],
+                    None,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn finds_the_frontmost_visible_control() {
+        assert_eq!(
+            find_item(&list(), None, "ok").unwrap(),
+            rect(100, 100, 160, 120)
+        );
+    }
+
+    #[test]
+    fn finds_in_a_named_window() {
+        assert_eq!(
+            find_item(&list(), Some("Back"), "OK").unwrap(),
+            rect(300, 0, 310, 10)
+        );
+        assert_eq!(
+            find_item(&list(), None, "Cancel").unwrap(),
+            rect(200, 100, 260, 120)
+        );
+    }
+
+    #[test]
+    fn finds_dialog_text_and_numbers() {
+        assert_eq!(
+            find_item(&list(), None, "Shut down?").unwrap(),
+            rect(10, 10, 90, 30)
+        );
+        assert_eq!(
+            find_item(&list(), None, "#3").unwrap(),
+            rect(10, 10, 90, 30)
+        );
+    }
+
+    #[test]
+    fn missing_items() {
+        assert!(find_item(&list(), Some("Hidden"), "OK").is_err());
+        assert!(find_item(&list(), Some("Nope"), "OK").is_err());
+        assert!(find_item(&list(), None, "#9").is_err());
+    }
+
+    #[test]
+    fn ambiguous_items() {
+        let mut l = list();
+        l.windows[0].controls.push(control("OK", rect(1, 1, 2, 2)));
+        assert!(
+            find_item(&l, None, "OK")
+                .unwrap_err()
+                .to_string()
+                .contains("2 places")
+        );
+    }
+
+    fn menu_item(number: i16, text: &str) -> MenuItem {
+        MenuItem {
+            number,
+            text: text.to_string(),
+            enabled: true,
+            key_equivalent: None,
+            mark: None,
+            submenu: None,
+            icon: 0,
+            style: 0,
+            bounds: None,
+            highlighted: false,
+        }
+    }
+
+    #[test]
+    fn menu_items_ignore_icon_marks_and_padding() {
+        let menu = Menu {
+            handle: 0,
+            id: 1,
+            title: Some("Apple".to_string()),
+            title_bounds: rect(0, 0, 10, 20),
+            enabled: true,
+            open: None,
+            items: vec![menu_item(1, "About  "), menu_item(2, "\0\0Calculator")],
+        };
+        assert_eq!(find_item_number(&menu, "Calculator"), Some(2));
+        assert_eq!(find_item_number(&menu, "About"), Some(1));
+        assert_eq!(find_item_number(&menu, "Nope"), None);
+    }
+
+    #[test]
+    fn the_apple_menu_by_name() {
+        let bar = MenuBar {
+            application: None,
+            height: 20,
+            menus: vec![Menu {
+                handle: 0,
+                id: 1,
+                title: Some("\u{F8FF}".to_string()),
+                title_bounds: rect(0, 0, 10, 20),
+                enabled: true,
+                open: None,
+                items: vec![],
+            }],
+        };
+        assert!(find_menu(&bar, "apple").is_ok());
+        assert!(
+            find_menu(&bar, "File")
+                .unwrap_err()
+                .to_string()
+                .contains("File")
+        );
+    }
+
+    #[test]
+    fn centers() {
+        assert_eq!(center(rect(10, 20, 30, 60)), (20, 40));
+    }
+
+    #[test]
+    fn base_images_are_refused() {
+        assert!(check_not_base(Path::new("/x/quadra700/base/disk.img")).is_err());
+        assert!(check_not_base(Path::new("/x/quadra700/runs/a/hdd0.img")).is_ok());
+    }
+}

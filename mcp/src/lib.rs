@@ -1,0 +1,7 @@
+//! An MCP server that drives a classic Mac in Snow: see [`tools`].
+
+pub mod driver;
+pub mod keys;
+pub mod protocol;
+pub mod summary;
+pub mod tools;

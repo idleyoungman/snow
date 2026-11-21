@@ -124,6 +124,9 @@ pub enum EmulatorCommand {
         application: String,
         what: GuestRead,
     },
+    /// Drops the reads still waiting for [`EmulatorCommand::ReadAtNextRequest`],
+    /// such as of an application that never asked
+    CancelPendingReads,
     /// Looks for bytes from an address on: answered by
     /// [`EmulatorEvent::MemorySearchResult`]
     MemorySearch {

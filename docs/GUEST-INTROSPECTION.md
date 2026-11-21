@@ -36,6 +36,7 @@ That also happens when it catches the Toolbox mid-change, so callers should retr
 | `c5bf803c` | **Idle signal.** `SetEventWaitTracking(true)` makes the CPU stop its step batch when `_WaitNextEvent` or `_GetNextEvent` executes (a generic A-line trap watch, `CpuM68k::set_trap_watch`). The emulator then reads whether the guest has anything to handle: queued events, or visible windows with an update region. `ReadEventWaits` returns the count of these requests, the cycle since which they have found nothing to do, and the cycle of the last one. `EventWaits::is_idle(now, since, settle)` says whether the guest has waited for input long enough after the last input. This replaces fixed waits after a click or key. |
 | `f18e103a` | **Per-application idle.** Event requests are kept by the application that makes them, named from `CurApName` at the trap, when the requester is the current process. `EventWaits::applications` holds each one's `ApplicationWaits`, and `EventWaits::is_idle(app, now, since, settle)` asks about one. `last_application` is the one that asked last. Desk accessory names lose the leading NULs the Apple menu marks them with. `snow-drive`: `until-idle:<settle>[,<cycles>[,<application>]]`. |
 | `740693cf` | **Targeted reads.** `ReadAtNextRequest { application, what }` (`what` is `GuestRead::WindowList` or `MenuBar`) answers with the usual `WindowList`/`MenuBar` event when that application next asks for an event, so the globals are its own and it is between operations. It starts tracking if that is off, answers in the order asked, and answers nothing if the application never asks. A menu is never pulled down at a request (the application is inside `_MenuSelect`), so menu-open detection still uses the immediate `ReadMenuBar`. `snow-drive`: `windows:<app>`, `menus:<app>`. |
+| `pending` | **MCP server** (`mcp/`, `snow-mcp`): the control surface below. Also `ReadAtNextRequest` can be dropped with `CancelPendingReads`. |
 
 All of this has been checked on a live System 7.5 boot, against screenshots:
 - the "shut down improperly" alert's items, text and bounds;
@@ -81,6 +82,50 @@ in bytes:
   - `mbTopScroll` at 20;
   - `mbBotScroll` at 22;
   - a reserved long at 24.
+
+## The MCP server
+
+`mcp/` is a workspace crate, `snow-mcp`: an MCP server on stdio that boots a Mac and drives it with
+the readers above. The emulator is single-threaded and only runs while a tool call steps it, so the
+guest is paused between calls. Register it with Claude Code:
+
+```
+cargo build --release -p snow-mcp
+claude mcp add snow -- /path/to/snow/target/release/snow-mcp
+```
+
+| Tool | What |
+|---|---|
+| `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
+| `state` | Windows (title, bounds, controls, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
+| `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails and says what the windows are. |
+| `choose_menu` | A menu item by name, `apple` for the Apple menu. |
+| `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
+| `type_text`, `key` | Text on a US keyboard; a key with modifiers. |
+| `screenshot`, `run` | The screen as a PNG; run for some cycles. |
+
+Calls are bounded: every wait takes a cycle limit (at most 5G), and a timeout is an error result,
+not a hang. Input tools return at once; the agent calls `wait_idle` after them.
+
+Design points:
+- **Protocol:** newline-delimited JSON-RPC, written by hand (`initialize`, `ping`, `tools/list`,
+  `tools/call`), as no MCP crate is in the dependency tree and the subset is small. Tool failures
+  are results with `isError`, which the model can read.
+- **Standard output is the protocol.** At startup the server keeps a private copy of descriptor 1
+  for it and points descriptor 1 at standard error, so a stray `println!` in the emulator
+  can't corrupt a message.
+- **No stale answers.** Reads start from an empty slot and a timed-out targeted read is cancelled
+  with `CancelPendingReads`, so a late answer can't be taken for the next read's. Events are
+  taken off the channel at every step.
+- **Disks:** the server never copies or deletes images. The agent makes a run folder per run.
+- Output is shaped for a model, not a debugger: only what says something, plain menu items as
+  strings.
+
+Checked live on System 7.5 over real MCP framing (a scripted client): `initialize`, `tools/list`,
+`boot`, `wait_idle`, the Apple menu's About This Macintosh and Calculator by name, `state` of the
+Finder while Calculator was in front, a read for an application that never asks (times out) followed
+by a read that is not answered with it, `type_text` (`2+3*4=` shows 20: the classic Calculator
+evaluates as it goes), a screenshot, and a clean shutdown.
 
 ## Test setup
 
@@ -130,11 +175,10 @@ In rough order:
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **Agent-facing control surface.** A long-running headless host, likely an MCP server, built on
-   `snow_core`, that keeps the emulator paused between commands. It would offer: boot,
-   window/menu/dialog state, choose a menu item, click a dialog item or control, type, wait until
-   idle, save and load state, screenshot as a fallback, plus the debugger (registers, memory,
-   breakpoints, trap history). `snow-drive` is the prototype.
+3. **More tools for the control surface.** Save and load state (the `savestates` feature), and the
+   debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
+   (a bomb alert, or a bus error). `snow-drive` could become a thin command-line client of the
+   crate's `Driver`.
 4. **Deploy loop.** Options:
    - Retro68's `LaunchAPPL` over Snow's serial bridge, with `LaunchAPPLServer` in the guest;
    - a Snow backend for `LaunchAPPL`, modelled on its Mini vMac one;

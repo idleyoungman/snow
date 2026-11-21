@@ -1719,6 +1719,7 @@ impl Tickable for Emulator {
                     EmulatorCommand::ReadMenuBar => {
                         self.send_guest_read(GuestRead::MenuBar)?;
                     }
+                    EmulatorCommand::CancelPendingReads => self.pending_reads.clear(),
                     EmulatorCommand::ReadAtNextRequest { application, what } => {
                         if self.event_waits.is_none() {
                             self.config.cpu_set_trap_watch(&EVENT_WAIT_TRAPS);

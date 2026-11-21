@@ -5016,6 +5016,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "snow-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "env_logger",
+ "libc",
+ "log",
+ "png 0.17.16",
+ "serde_json",
+ "snow_core",
+]
+
+[[package]]
 name = "snow_appletalk"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,477 @@
+//! The tools of the server, which map onto the [`Driver`]: boot a Mac, see
+//! what it shows, give it input, wait for it to settle.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+use crate::driver::{BootConfig, Driver, Timeout, check_not_base};
+use crate::keys;
+use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
+use crate::summary;
+
+/// The most cycles a call may run the guest for, so that a call returns in
+/// time for the client that waits for it: about 3 minutes of guest time
+const MAX_CYCLES: u64 = 5_000_000_000;
+
+/// The cycles a wait for an application's next event request takes by default
+const REQUEST_BUDGET: u64 = 200_000_000;
+
+/// The server: at most one Mac, which `boot` replaces
+#[derive(Default)]
+pub struct Server {
+    driver: Option<Driver>,
+}
+
+impl Server {
+    fn driver(&mut self) -> Result<&mut Driver> {
+        self.driver
+            .as_mut()
+            .context("no Mac is booted: call boot first")
+    }
+
+    fn dispatch(&mut self, name: &str, args: &Value) -> Result<ToolResult> {
+        match name {
+            "boot" => self.boot(args),
+            "state" => self.state(args),
+            "wait_idle" => self.wait_idle(args),
+            "choose_menu" => {
+                let (menu, item) = (str_arg(args, "menu")?, str_arg(args, "item")?);
+                self.driver()?.choose_menu(menu, item)?;
+                Ok(ToolResult::text(format!("chose {menu}/{item}")))
+            }
+            "click" => {
+                let (x, y) = (coordinate(args, "x")?, coordinate(args, "y")?);
+                let d = self.driver()?;
+                if bool_arg(args, "double") {
+                    d.double_click(x, y)?;
+                } else {
+                    d.click(x, y)?;
+                }
+                Ok(ToolResult::text(format!("clicked ({x}, {y})")))
+            }
+            "click_item" => {
+                let item = str_arg(args, "item")?;
+                let window = opt_str(args, "window");
+                let d = self.driver()?;
+                d.click_item(window, item)?;
+                if bool_arg(args, "double") {
+                    d.click_item(window, item)?;
+                }
+                Ok(ToolResult::text(format!("clicked {item}")))
+            }
+            "type_text" => {
+                let text = str_arg(args, "text")?;
+                self.driver()?.type_text(text)?;
+                Ok(ToolResult::text(format!(
+                    "typed {} characters",
+                    text.chars().count()
+                )))
+            }
+            "key" => self.key(args),
+            "screenshot" => Ok(ToolResult {
+                content: vec![Content::Png(self.driver()?.screenshot()?)],
+                is_error: false,
+            }),
+            "run" => {
+                let cycles = cycles_arg(args, "cycles", None)?;
+                self.driver()?.run(cycles)?;
+                Ok(ToolResult::text(format!("ran {cycles} cycles")))
+            }
+            _ => bail!("no tool {name}"),
+        }
+    }
+
+    fn boot(&mut self, args: &Value) -> Result<ToolResult> {
+        let disks: Vec<PathBuf> = args
+            .get("disks")
+            .and_then(Value::as_array)
+            .context("disks is a list of hard disk image paths")?
+            .iter()
+            .map(|d| {
+                d.as_str()
+                    .map(PathBuf::from)
+                    .context("a disk path is a string")
+            })
+            .collect::<Result<_>>()?;
+        let pram = opt_str(args, "pram").map(PathBuf::from);
+        for path in disks.iter().chain(&pram) {
+            check_not_base(path)?;
+        }
+        let config = BootConfig {
+            rom: PathBuf::from(str_arg(args, "rom")?),
+            disks,
+            pram,
+            ram_mb: args.get("ram_mb").and_then(Value::as_u64).unwrap_or(32) as usize,
+        };
+        // The old machine goes first: it holds its disks and PRAM
+        self.driver = None;
+        let driver = Driver::boot(&config)?;
+        let model = driver.model;
+        self.driver = Some(driver);
+        Ok(ToolResult::text(format!(
+            "booted a {model:?}; wait_idle with settle 20000000 to let startup finish"
+        )))
+    }
+
+    fn state(&mut self, args: &Value) -> Result<ToolResult> {
+        let application = opt_str(args, "application");
+        let budget = cycles_arg(args, "budget", Some(REQUEST_BUDGET))?;
+        let d = self.driver()?;
+        Ok(ToolResult::text(state_json(
+            d,
+            application,
+            budget,
+            args.get("windows").and_then(Value::as_bool).unwrap_or(true),
+            args.get("menus").and_then(Value::as_bool).unwrap_or(true),
+        )?))
+    }
+
+    fn wait_idle(&mut self, args: &Value) -> Result<ToolResult> {
+        let settle = cycles_arg(args, "settle", Some(2_000_000))?;
+        let budget = cycles_arg(args, "budget", Some(500_000_000))?;
+        let application = opt_str(args, "application");
+        let d = self.driver()?;
+        match d.until_idle(settle, budget, application) {
+            Ok(idle) => Ok(ToolResult::text(format!(
+                "{} idle: {} cycles since the last input, {} requests for events",
+                idle.application, idle.after_input, idle.requests
+            ))),
+            Err(e) if e.downcast_ref::<Timeout>().is_some() => {
+                // What it is doing instead is the most useful thing to say
+                let state = state_json(d, None, REQUEST_BUDGET, true, false)
+                    .unwrap_or_else(|e| format!("(state unreadable: {e:#})"));
+                Ok(ToolResult::error(format!("{e}; the windows are {state}")))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn key(&mut self, args: &Value) -> Result<ToolResult> {
+        let name = str_arg(args, "key")?;
+        let scancode = key_code(name)?;
+        let held: Vec<u8> = args
+            .get("modifiers")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .map(|m| key_code(m.as_str().context("a modifier is a key name")?))
+                    .collect::<Result<_>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        self.driver()?.key(scancode, &held)?;
+        Ok(ToolResult::text(format!("pressed {name}")))
+    }
+}
+
+/// The windows and menus as one JSON text
+fn state_json(
+    d: &mut Driver,
+    application: Option<&str>,
+    budget: u64,
+    windows: bool,
+    menus: bool,
+) -> Result<String> {
+    let mut out = Map::new();
+    if windows {
+        let Value::Object(w) = summary::windows(&d.windows(application, budget)?) else {
+            unreachable!()
+        };
+        out.extend(w);
+    }
+    if menus {
+        let Value::Object(m) = summary::menus(&d.menu_bar(application, budget)?) else {
+            unreachable!()
+        };
+        out.extend(m);
+    }
+    Ok(Value::Object(out).to_string())
+}
+
+impl Tools for Server {
+    fn tools(&self) -> Vec<ToolSpec> {
+        specs()
+    }
+
+    fn call(&mut self, name: &str, arguments: &Value) -> ToolResult {
+        match catch_unwind(AssertUnwindSafe(|| self.dispatch(name, arguments))) {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => ToolResult::error(format!("{e:#}")),
+            Err(_) => {
+                // Not to be trusted after a panic
+                self.driver = None;
+                ToolResult::error("the emulator panicked and was dropped: boot again")
+            }
+        }
+    }
+}
+
+// ---- Arguments
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    opt_str(args, key).with_context(|| format!("{key} is a string, and required"))
+}
+
+fn bool_arg(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn coordinate(args: &Value, key: &str) -> Result<u16> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .with_context(|| format!("{key} is a screen coordinate, 0 or more"))
+}
+
+/// A number of cycles, at most [`MAX_CYCLES`]
+fn cycles_arg(args: &Value, key: &str, default: Option<u64>) -> Result<u64> {
+    let cycles = match (args.get(key), default) {
+        (Some(v), _) => v
+            .as_u64()
+            .with_context(|| format!("{key} is a number of cycles"))?,
+        (None, Some(default)) => default,
+        (None, None) => bail!("{key} is required"),
+    };
+    if cycles > MAX_CYCLES {
+        bail!("{key} is at most {MAX_CYCLES} cycles: wait again if it isn't enough");
+    }
+    Ok(cycles)
+}
+
+/// A key by name, or by scancode as `0x24`
+fn key_code(name: &str) -> Result<u8> {
+    if let Some(hex) = name.strip_prefix("0x") {
+        return u8::from_str_radix(hex, 16).with_context(|| format!("{name} isn't a scancode"));
+    }
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if let Some((code, false)) = keys::for_char(c) {
+            return Ok(code);
+        }
+    }
+    keys::named(name).with_context(|| {
+        format!("no key {name}: a character, 0x<scancode>, or return, tab, space, delete, escape, command, shift, option, control, left, right, up, down")
+    })
+}
+
+// ---- Descriptions
+
+fn object(properties: &Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": properties, "required": required})
+}
+
+fn specs() -> Vec<ToolSpec> {
+    const CYCLES: &str = "Cycles are the emulated CPU's clock ticks: 2000000 is about 80 ms of guest time on a Quadra 700.";
+    vec![
+        ToolSpec {
+            name: "boot",
+            description: "Boots a Mac (replacing any that is running) from a ROM and hard disk images. \
+                The disk and PRAM images are written to: give copies, never the pristine ones, and \
+                make a fresh copy for each run. Call wait_idle (settle 20000000) afterwards.".into(),
+            schema: object(
+                &json!({
+                    "rom": {"type": "string", "description": "Path of the ROM image"},
+                    "disks": {"type": "array", "items": {"type": "string"},
+                        "description": "Hard disk images, at SCSI IDs 0 and up; the first boots"},
+                    "pram": {"type": "string", "description": "Path of the PRAM image to keep, if any"},
+                    "ram_mb": {"type": "integer", "description": "RAM size in MB (default 32)"},
+                }),
+                &["rom", "disks"],
+            ),
+        },
+        ToolSpec {
+            name: "state",
+            description: "What the guest shows, read from its memory: the windows front to back \
+                (title, bounds, controls, dialog items with their text) and the menu bar with its \
+                items. Rectangles are [left, top, right, bottom] in screen coordinates. Without an \
+                application it is of whichever process is running; with one, it is read when that \
+                application next asks for an event, which is when its structures are consistent. \
+                A menu that is pulled down is only seen without an application.".into(),
+            schema: object(
+                &json!({
+                    "application": {"type": "string", "description": "Name of an application, as in the state"},
+                    "windows": {"type": "boolean", "description": "Include the windows (default true)"},
+                    "menus": {"type": "boolean", "description": "Include the menus (default true)"},
+                    "budget": {"type": "integer", "description": "Cycles to wait for the application's event request (default 200000000)"},
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "wait_idle",
+            description: format!(
+                "Runs the guest until the application is waiting for input: its requests for events \
+                have found nothing to handle for `settle` cycles since the last input. Call it after \
+                every input and before reading the state. `settle` must exceed the longest time the \
+                application works between two requests: 2000000 after a click or key; 20000000 after \
+                boot, and for an application that works in the background. Fails, with the windows, \
+                if the application isn't idle in `budget` cycles. {CYCLES}"
+            ),
+            schema: object(
+                &json!({
+                    "settle": {"type": "integer", "description": "Cycles of waiting that count as idle (default 2000000)"},
+                    "budget": {"type": "integer", "description": "Cycles to give up after (default 500000000)"},
+                    "application": {"type": "string", "description": "The application to wait for (default: the one that asked for an event last)"},
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "choose_menu",
+            description: "Chooses a menu item with the mouse, by name: menu \"apple\" for the Apple menu, \
+                or a title such as \"File\"; the item is its text, such as \"Shut Down\". Follow it with wait_idle.".into(),
+            schema: object(
+                &json!({
+                    "menu": {"type": "string"},
+                    "item": {"type": "string"},
+                }),
+                &["menu", "item"],
+            ),
+        },
+        ToolSpec {
+            name: "click",
+            description: "Clicks at a screen point (the mouse is moved there first). Follow it with wait_idle.".into(),
+            schema: object(
+                &json!({
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "double": {"type": "boolean"},
+                }),
+                &["x", "y"],
+            ),
+        },
+        ToolSpec {
+            name: "click_item",
+            description: "Clicks in the middle of a control or dialog item, found by name in the windows: \
+                the title of a control, the text of a dialog item, or \"#3\" for a dialog item by number. \
+                Without a window it is in the frontmost visible one that has it. Follow it with wait_idle.".into(),
+            schema: object(
+                &json!({
+                    "item": {"type": "string"},
+                    "window": {"type": "string", "description": "Title of the window"},
+                    "double": {"type": "boolean"},
+                }),
+                &["item"],
+            ),
+        },
+        ToolSpec {
+            name: "type_text",
+            description: "Types text on a US keyboard, as key presses, to whatever has the keyboard focus. \
+                A newline is the Return key. Follow it with wait_idle.".into(),
+            schema: object(&json!({"text": {"type": "string"}}), &["text"]),
+        },
+        ToolSpec {
+            name: "key",
+            description: "Presses a key, with modifiers held: a character, \"0x24\" for a scancode, or return, \
+                tab, space, delete, escape, left, right, up, down. For a shortcut, key \"q\" with \
+                modifiers [\"command\"]. Follow it with wait_idle.".into(),
+            schema: object(
+                &json!({
+                    "key": {"type": "string"},
+                    "modifiers": {"type": "array", "items": {"type": "string"},
+                        "description": "command, shift, option, control"},
+                }),
+                &["key"],
+            ),
+        },
+        ToolSpec {
+            name: "screenshot",
+            description: "The screen as an image. State is cheaper and exact: use this to check what \
+                state can't say, such as the contents of a drawing.".into(),
+            schema: object(&json!({}), &[]),
+        },
+        ToolSpec {
+            name: "run",
+            description: format!("Runs the guest for a number of cycles, with no input. {CYCLES}"),
+            schema: object(&json!({"cycles": {"type": "integer"}}), &["cycles"]),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_names_are_valid_and_unique() {
+        let specs = specs();
+        let mut names = std::collections::HashSet::new();
+        for spec in &specs {
+            assert!(
+                spec.name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            );
+            assert!(names.insert(spec.name));
+            assert_eq!(spec.schema["type"], "object");
+        }
+    }
+
+    #[test]
+    fn every_tool_is_dispatched() {
+        let mut server = Server::default();
+        for spec in specs() {
+            // Without a machine, a tool says so; with no such tool, it'd say that
+            let result = server.call(spec.name, &json!({}));
+            let text = match &result.content[0] {
+                Content::Text(t) => t.clone(),
+                Content::Png(_) => String::new(),
+            };
+            assert!(!text.starts_with("no tool"), "{}: {text}", spec.name);
+        }
+    }
+
+    #[test]
+    fn without_a_machine() {
+        let mut server = Server::default();
+        let r = server.call("state", &json!({}));
+        assert!(r.is_error);
+        assert_eq!(
+            r.content,
+            vec![Content::Text("no Mac is booted: call boot first".into())]
+        );
+    }
+
+    #[test]
+    fn boot_refuses_pristine_images() {
+        let mut server = Server::default();
+        let r = server.call(
+            "boot",
+            &json!({"rom": "r.bin", "disks": ["/x/base/disk.img"]}),
+        );
+        assert!(r.is_error);
+        let Content::Text(t) = &r.content[0] else {
+            panic!()
+        };
+        assert!(t.contains("pristine"), "{t}");
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(key_code("q").unwrap(), 0x0C);
+        assert_eq!(key_code("0x24").unwrap(), 0x24);
+        assert_eq!(key_code("Return").unwrap(), 0x24);
+        assert_eq!(key_code("command").unwrap(), 0x37);
+        // A shifted character isn't a key of its own
+        assert!(key_code("Q").is_err());
+        assert!(key_code("nonsense").is_err());
+    }
+
+    #[test]
+    fn argument_limits() {
+        assert!(cycles_arg(&json!({"c": 10}), "c", None).is_ok());
+        assert!(cycles_arg(&json!({"c": MAX_CYCLES + 1}), "c", None).is_err());
+        assert!(cycles_arg(&json!({}), "c", None).is_err());
+        assert_eq!(cycles_arg(&json!({}), "c", Some(7)).unwrap(), 7);
+        assert!(coordinate(&json!({"x": -1}), "x").is_err());
+        assert!(coordinate(&json!({"x": 70000}), "x").is_err());
+        assert_eq!(coordinate(&json!({"x": 5}), "x").unwrap(), 5);
+    }
+}
