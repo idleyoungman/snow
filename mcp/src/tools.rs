@@ -165,9 +165,26 @@ impl Server {
                 Ok(ToolResult::text(Value::Object(report).to_string()))
             }
             Err(e) if e.downcast_ref::<Timeout>().is_some() => {
-                // The Finder's windows say whether it started, and what stands in the way
+                // The program that is running says whether it started: one that is
+                // the current process is running, though it never waits for input,
+                // as one that polls the mouse doesn't. The Finder is what is left
+                // when it didn't start or has quit.
+                let running = d
+                    .windows(None, 0)
+                    .ok()
+                    .and_then(|list| list.application)
+                    .is_some_and(|current| current == deployed.application);
                 let state = state_json(d, None, REQUEST_BUDGET, true, false)
                     .unwrap_or_else(|e| format!("(state unreadable: {e:#})"));
+                if running {
+                    report.insert("idle".into(), json!(false));
+                    report.insert("not_idle_because".into(), json!(e.to_string()));
+                    report.insert(
+                        "windows".into(),
+                        serde_json::from_str(&state).unwrap_or(json!(state)),
+                    );
+                    return Ok(ToolResult::text(Value::Object(report).to_string()));
+                }
                 Ok(ToolResult::error(format!(
                     "{e}; deployed to {} and booted; the windows are {state}",
                     deployed.run_dir.display()
@@ -379,7 +396,9 @@ fn specs() -> Vec<ToolSpec> {
             description: "Gets a built program onto a Mac and runs it: makes a new run folder in `runs_dir` \
                 with a copy of `base_disk` (and `base_pram`), installs the MacBinary `app` (what Retro68 \
                 builds, `.bin`) in the Startup Items folder of the copy with hfsutils, boots it, and waits \
-                for the program to start and wait for input. Nothing existing is overwritten or deleted. \
+                for the program to start and wait for input. If it runs but never waits for input (it polls the \
+                mouse, say), that is a result, not an error: it says `idle: false`, why, and the windows. If \
+                it didn't start or crashed, that is an error. Nothing existing is overwritten or deleted. \
                 Each deploy is a fresh boot, so a program that crashed or hung is redeployed, not repaired. \
                 Returns the program's name, to pass as `application` to state and wait_idle, and the run \
                 folder, where its disk is kept. Needs hfsutils on the path, or in the folder named by the \

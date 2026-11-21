@@ -4,8 +4,9 @@
 //! A wait that runs out of cycles says only that. The cases differ, and what
 //! to do about them with them:
 //!
-//! - the application never asked for an event: it didn't start, or failed
-//!   before its event loop;
+//! - the application never asked for an event: if it is the current process it
+//!   runs without asking (a program that polls the mouse does); if not, it
+//!   didn't start, or failed before its event loop;
 //! - it asked, and then stopped, and another process is current: it quit or
 //!   crashed (System 7 ends an application that causes an error, and the
 //!   Finder says so in an alert);
@@ -23,7 +24,10 @@ pub const SILENT: Ticks = 50_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Diagnosis {
-    /// It has made no request for an event
+    /// It has made no request for an event, and is the current process
+    NeverAskedRunning,
+    /// It has made no request for an event, and isn't the current process (or
+    /// that isn't known)
     NeverAsked,
     /// Its last request was `silent` cycles ago, and `current` is the current
     /// process
@@ -47,7 +51,11 @@ pub fn diagnose(
         .get(application)
         .and_then(|w| w.last_request)
     else {
-        return Diagnosis::NeverAsked;
+        return if current == Some(application) {
+            Diagnosis::NeverAskedRunning
+        } else {
+            Diagnosis::NeverAsked
+        };
     };
     let ago = now.saturating_sub(last);
     if ago <= SILENT {
@@ -66,6 +74,10 @@ impl Diagnosis {
     /// What to tell the caller about `application`
     pub fn message(&self, application: &str) -> String {
         match self {
+            Self::NeverAskedRunning => format!(
+                "{application} is running but has never asked for an event \
+                 (a program that polls the mouse doesn't)"
+            ),
             Self::NeverAsked => format!(
                 "{application} has never asked for an event: it didn't start, \
                  or failed before its event loop"
@@ -111,11 +123,30 @@ mod tests {
             diagnose("LoopTest", Some("Finder"), &w, 1_000_000_000),
             Diagnosis::NeverAsked
         );
-        // Known, but without a request
+        // Known, but without a request, and not current
         let w = waits("LoopTest", None);
         assert_eq!(
-            diagnose("LoopTest", Some("LoopTest"), &w, 1_000_000_000),
+            diagnose("LoopTest", Some("Finder"), &w, 1_000_000_000),
             Diagnosis::NeverAsked
+        );
+        assert_eq!(
+            diagnose("LoopTest", None, &w, 1_000_000_000),
+            Diagnosis::NeverAsked
+        );
+    }
+
+    #[test]
+    fn running_without_asking() {
+        // Raytracer polls the mouse: it is current, and has no request
+        let w = waits("Finder", Some(100));
+        assert_eq!(
+            diagnose("Raytracer", Some("Raytracer"), &w, 1_000_000_000),
+            Diagnosis::NeverAskedRunning
+        );
+        let w = waits("Raytracer", None);
+        assert_eq!(
+            diagnose("Raytracer", Some("Raytracer"), &w, 1_000_000_000),
+            Diagnosis::NeverAskedRunning
         );
     }
 
@@ -173,6 +204,8 @@ mod tests {
     fn messages_name_the_case() {
         let msg = |d: Diagnosis| d.message("LoopTest");
         assert!(msg(Diagnosis::NeverAsked).contains("never asked"));
+        assert!(msg(Diagnosis::NeverAsked).contains("didn't start"));
+        assert!(msg(Diagnosis::NeverAskedRunning).contains("is running"));
         assert!(
             msg(Diagnosis::Gone {
                 silent: 5,

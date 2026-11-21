@@ -99,7 +99,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 
 | Tool | What |
 |---|---|
-| `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). |
+| `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). A program that runs but never waits for input is a result (`idle: false`, why, the windows), not an error. |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
@@ -173,6 +173,13 @@ carries its source: copy `Retro68/hfsutils` to a new folder, `./configure --pref
 use the programs `hformat`, `hmount`, `hcopy`, `hls`, `humount` from it. Here it is in
 `~/snow/quadra700/tools/hfsutils/bin`.
 
+A program that runs but never waits for input: `deploy` waits for it to read as idle, and gives up
+after its `budget`. It then asks which process is current. If that is the program, it is running,
+and `deploy` returns it as a result, with `idle: false`, `not_idle_because` (the diagnosis, see
+[Why a wait times out](#why-a-wait-times-out)) and the windows; `Raytracer` is one. If the Finder
+is current, the program didn't start, or has quit or crashed, and that is an error, as before (the
+`SystemExtension` INIT, which never is a process, is one). Checked live with both.
+
 Details that matter:
 - **The name is the one in the MacBinary header**, decoded as MacRoman, which is what the guest
   calls the application (`CurApName`), so `wait_idle` and `state` can name it. hfsutils prints
@@ -205,7 +212,9 @@ Checked live:
   in a `screenshot`. It never goes idle because `raytracer.c` never asks for an event: after
   drawing it loops on `while(!Button())`, which reads the mouse directly, so `wait_idle` has no
   request to count. For a program like that, use `run` for a fixed number of cycles and then
-  `screenshot`. Not tried: clicking to end it;
+  `screenshot`. Not tried: clicking to end it. `deploy` has since been changed so that a program
+  like this is a result, not an error: see "A program that runs but never waits" under
+  [The deploy loop](#the-deploy-loop);
 - `Launcher.bin` launched from Startup Items, and `deploy` failed with "not idle after 3000000000
   cycles". The error carried one window, "Retro68 Console" at `[5,45,635,475]`; its explanatory
   text ("Insert a disk or hit any key to abort.") is in the `screenshot` only. A further
@@ -241,10 +250,6 @@ has been deployed since. `cargo test` works in folders under `snow-mcp-tests` in
 each test removes its own folder when it ends.
 
 Not done, in rough order of what a development loop would want next:
-- **A deploy that doesn't wait for idle.** A program that polls `Button()` or the keyboard
-  directly, as the `Raytracer` sample does, never asks for an event, so `deploy` reports a failure
-  although the program launched. An option to return the windows instead, or to run for a fixed
-  number of cycles, would cover it.
 - **Output and exit status** as LaunchAPPL gives them, over its serial protocol, which wants
   `LaunchAPPLServer` in the guest and a host end for Snow's serial bridge.
 - **No reboot:** a floppy image with the program, inserted into the running Mac
@@ -393,7 +398,8 @@ application's requests for events (`EventWaits`) and which process is current, i
 
 | The application | The message says |
 |---|---|
-| never asked for an event | it didn't start, or failed before its event loop |
+| never asked for an event, and is the current process | it is running but never asks (a program that polls the mouse doesn't) |
+| never asked for an event, and isn't current | it didn't start, or failed before its event loop |
 | asked, then stopped for more than 50M cycles (2 s of guest time), and another process is current | it is no longer running: it quit or crashed |
 | stopped asking and is still current | hung, or busy without asking (a program that polls the mouse is) |
 | is still asking, and has not stayed idle | each request finds an event or an update to handle |
@@ -503,8 +509,8 @@ rest is coverage that can grow as programs need it.
 - An application that invalidates the same rectangle before every request looks idle, as an
   update region that stays as it was is ignored.
 - A program that polls `Button()` or the keyboard, as `Raytracer` does, never asks for an event,
-  so `wait_idle` can't work and `deploy` reports a failure for a program that launched. There is
-  no option to return the windows, or to run a fixed number of cycles, instead.
+  so `wait_idle` can't work. `deploy` reports it as running (`idle: false`), and the agent then uses
+  `run` and `screenshot` or `state`.
 - Work between requests isn't measured, so settle times are tuned by hand (2M cycles after input,
   20M after boot).
 
