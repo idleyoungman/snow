@@ -35,6 +35,7 @@ That also happens when it catches the Toolbox mid-change, so callers should retr
 | `e68069ad` | **Menu bar.** `ReadMenuBar` returns `EmulatorEvent::MenuBar`: the current application's menus left to right, with ID, title, title bounds in the menu bar, and items (text, enabled, key equivalent, mark, submenu, icon, style). System 7's Help and Application menus are recognised: their titles are icons, and they sit at the right edge. `RUNNER_MENUS=1` logs it. |
 | `c5bf803c` | **Idle signal.** `SetEventWaitTracking(true)` makes the CPU stop its step batch when `_WaitNextEvent` or `_GetNextEvent` executes (a generic A-line trap watch, `CpuM68k::set_trap_watch`). The emulator then reads whether the guest has anything to handle: queued events, or visible windows with an update region. `ReadEventWaits` returns the count of these requests, the cycle since which they have found nothing to do, and the cycle of the last one. `EventWaits::is_idle(now, since, settle)` says whether the guest has waited for input long enough after the last input. This replaces fixed waits after a click or key. |
 | `f18e103a` | **Per-application idle.** Event requests are kept by the application that makes them, named from `CurApName` at the trap, when the requester is the current process. `EventWaits::applications` holds each one's `ApplicationWaits`, and `EventWaits::is_idle(app, now, since, settle)` asks about one. `last_application` is the one that asked last. Desk accessory names lose the leading NULs the Apple menu marks them with. `snow-drive`: `until-idle:<settle>[,<cycles>[,<application>]]`. |
+| `pending` | **Targeted reads.** `ReadAtNextRequest { application, what }` (`what` is `GuestRead::WindowList` or `MenuBar`) answers with the usual `WindowList`/`MenuBar` event when that application next asks for an event, so the globals are its own and it is between operations. It starts tracking if that is off, answers in the order asked, and answers nothing if the application never asks. A menu is never pulled down at a request (the application is inside `_MenuSelect`), so menu-open detection still uses the immediate `ReadMenuBar`. `snow-drive`: `windows:<app>`, `menus:<app>`. |
 
 All of this has been checked on a live System 7.5 boot, against screenshots:
 - the "shut down improperly" alert's items, text and bounds;
@@ -42,6 +43,7 @@ All of this has been checked on a live System 7.5 boot, against screenshots:
 - About This Macintosh appearing after it was chosen from the Apple menu;
 - a clean shutdown driven entirely by scripted input;
 - Calculator launched from the Apple menu, and `until-idle:…,Calculator` returning once Calculator itself was idle, though the Finder kept asking in the background;
+- with Calculator in front, `windows:Finder` / `menus:Finder` returning the Finder's windows and menus and `windows:Calculator` / `menus:Calculator` Calculator's;
 - `menu:View/by Name`, `menu:apple/About This Macintosh…` and `menu:Special/Shut Down` chosen by name in one run, with no coordinates (this checks the `MB_TOP_SCROLL` offset: computed item rows land on the right item).
 
 ### Menu-open signal and menu item positions
@@ -111,8 +113,8 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
   20M after boot.
 - **Launches break the cooperative-multitasking assumption.** While Calculator was launching, the
   Finder kept making idle requests in the background, so a global `until-idle` returned before
-  Calculator was up. Idle is now kept per application. Reads of windows and menus still see
-  whichever process is current.
+  Calculator was up. Idle is now kept per application, and reads can be made at an
+  application's own event request. Plain reads still see whichever process is current.
 - **An alert drawn before the Finder never reads as idle.** The "not shut down properly" alert never
   produced an idle request. Not yet investigated; a guess is that its window keeps a pending
   update region.
@@ -123,26 +125,22 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
 
 In rough order:
 
-1. **Make reads specific to a process.** Idle is per application now. What's left is the reads: let
-   `ReadWindowList`/`ReadMenuBar` take an application and answer at that application's next event
-   request, so the globals read are that process's, not whichever is current. Another option is to
-   find the Process Manager's frontmost process.
-2. **Find why the boot-time alert never reads as idle.** It may be update regions an application
+1. **Find why the boot-time alert never reads as idle.** It may be update regions an application
    never handles, or system alerts drawn outside any process.
-3. **Measure work between requests.** Counting the cycles from a request's return to the next
+2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-4. **Agent-facing control surface.** A long-running headless host, likely an MCP server, built on
+3. **Agent-facing control surface.** A long-running headless host, likely an MCP server, built on
    `snow_core`, that keeps the emulator paused between commands. It would offer: boot,
    window/menu/dialog state, choose a menu item, click a dialog item or control, type, wait until
    idle, save and load state, screenshot as a fallback, plus the debugger (registers, memory,
    breakpoints, trap history). `snow-drive` is the prototype.
-5. **Deploy loop.** Options:
+4. **Deploy loop.** Options:
    - Retro68's `LaunchAPPL` over Snow's serial bridge, with `LaunchAPPLServer` in the guest;
    - a Snow backend for `LaunchAPPL`, modelled on its Mini vMac one;
    - serving the build folder over Snow's AppleTalk/AFP server;
    - hot-swapping the floppy image Retro68 builds.
-6. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
+5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
    window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
    content no Toolbox structure describes.

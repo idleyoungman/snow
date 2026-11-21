@@ -57,7 +57,7 @@ use crate::emulator::comm::{EmulatorSpeed, UserMessageType};
 use crate::mac::scsi::bus::ScsiBus;
 use comm::{
     Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver,
-    EmulatorStatus, EventWaits, GuestScreen, InputRecording, MemoryNotifierRange,
+    EmulatorStatus, EventWaits, GuestRead, GuestScreen, InputRecording, MemoryNotifierRange,
 };
 
 /// The traps that ask the Event Manager for an event: _WaitNextEvent and
@@ -477,6 +477,8 @@ pub struct Emulator {
     iie_in_front: bool,
     /// The guest's requests for events, while they are tracked
     event_waits: Option<EventWaits>,
+    /// Reads waiting for an application's next request for an event
+    pending_reads: Vec<(String, GuestRead)>,
     model: MacModel,
     record_input: Option<InputRecording>,
     replay_input: VecDeque<(Ticks, EmulatorCommand)>,
@@ -646,6 +648,7 @@ impl Emulator {
             last_update: Instant::now(),
             iie_in_front: false,
             event_waits: None,
+            pending_reads: vec![],
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -767,6 +770,7 @@ impl Emulator {
             last_update: Instant::now(),
             iie_in_front: false,
             event_waits: None,
+            pending_reads: vec![],
             model,
             record_input: None,
             replay_input: VecDeque::default(),
@@ -1230,7 +1234,7 @@ impl Emulator {
         //}
 
         if let Some(trap) = self.config.cpu_take_trap_hit() {
-            self.event_wait(trap);
+            self.event_wait(trap)?;
         }
 
         if self.run && self.config.cpu_get_clr_breakpoint_hit() {
@@ -1251,9 +1255,9 @@ impl Emulator {
 
     /// Notes a request for an event by the guest, which has just trapped to
     /// the Event Manager
-    fn event_wait(&mut self, trap: Word) {
+    fn event_wait(&mut self, trap: Word) -> Result<()> {
         let Some(waits) = self.event_waits.as_mut() else {
-            return;
+            return Ok(());
         };
         let config = &mut self.config;
         let application =
@@ -1265,6 +1269,32 @@ impl Emulator {
         // What can't be read counts as something to handle
         let idle = state.as_ref().is_some_and(|s| s.is_idle());
         waits.record(application.as_deref(), idle, now);
+
+        if let Some(application) = application {
+            // Answer in the order asked
+            let (due, waiting) = std::mem::take(&mut self.pending_reads)
+                .into_iter()
+                .partition(|(name, _)| *name == application);
+            self.pending_reads = waiting;
+            for (_, what) in due {
+                self.send_guest_read(what)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads what `what` says from the guest as it is now, and sends it
+    fn send_guest_read(&mut self, what: GuestRead) -> Result<()> {
+        let config = &mut self.config;
+        let read = |addr| config.cpu_inspect_read(addr, false);
+        let event = match what {
+            GuestRead::WindowList => {
+                EmulatorEvent::WindowList(crate::util::mac::read_window_list(read))
+            }
+            GuestRead::MenuBar => EmulatorEvent::MenuBar(crate::util::mac::read_menu_bar(read)),
+        };
+        self.event_sender.send(event)?;
+        Ok(())
     }
 
     /// Gives the machine the sound output of the host, and each CD-ROM drive too, for audio CDs
@@ -1674,27 +1704,27 @@ impl Tickable for Emulator {
                         self.event_sender.send(EmulatorEvent::ScrapText(text))?;
                     }
                     EmulatorCommand::ReadWindowList => {
-                        let config = &mut self.config;
-                        let windows = crate::util::mac::read_window_list(|addr| {
-                            config.cpu_inspect_read(addr, false)
-                        });
-                        self.event_sender.send(EmulatorEvent::WindowList(windows))?;
+                        self.send_guest_read(GuestRead::WindowList)?;
                     }
                     EmulatorCommand::SetEventWaitTracking(enable) => {
                         let traps: &[Word] = if enable { &EVENT_WAIT_TRAPS } else { &[] };
                         self.config.cpu_set_trap_watch(traps);
                         self.event_waits = enable.then(EventWaits::default);
+                        self.pending_reads.clear();
                     }
                     EmulatorCommand::ReadEventWaits => {
                         self.event_sender
                             .send(EmulatorEvent::EventWaits(self.event_waits.clone()))?;
                     }
                     EmulatorCommand::ReadMenuBar => {
-                        let config = &mut self.config;
-                        let menus = crate::util::mac::read_menu_bar(|addr| {
-                            config.cpu_inspect_read(addr, false)
-                        });
-                        self.event_sender.send(EmulatorEvent::MenuBar(menus))?;
+                        self.send_guest_read(GuestRead::MenuBar)?;
+                    }
+                    EmulatorCommand::ReadAtNextRequest { application, what } => {
+                        if self.event_waits.is_none() {
+                            self.config.cpu_set_trap_watch(&EVENT_WAIT_TRAPS);
+                            self.event_waits = Some(EventWaits::default());
+                        }
+                        self.pending_reads.push((application, what));
                     }
                     EmulatorCommand::MemorySearch {
                         start,

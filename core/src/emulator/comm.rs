@@ -27,6 +27,15 @@ pub type EmulatorEventReceiver = crossbeam_channel::Receiver<EmulatorEvent>;
 
 pub type InputRecording = Vec<(Ticks, EmulatorCommand)>;
 
+/// What [`EmulatorCommand::ReadAtNextRequest`] reads
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestRead {
+    /// Answered by [`EmulatorEvent::WindowList`]
+    WindowList,
+    /// Answered by [`EmulatorEvent::MenuBar`]
+    MenuBar,
+}
+
 /// A command/event that can be sent to the emulator
 #[derive(Serialize, Deserialize, Clone)]
 pub enum EmulatorCommand {
@@ -100,6 +109,21 @@ pub enum EmulatorCommand {
     /// Reads the Menu Manager's menu bar of the current application:
     /// answered by [`EmulatorEvent::MenuBar`]
     ReadMenuBar,
+    /// Reads from the guest when `application` next asks for an event, which
+    /// is when the Toolbox structures are the ones of that process, and
+    /// between its operations. Answered by the event for what is read, which
+    /// comes in the order of the requests. Starts tracking the guest's
+    /// requests for events if they aren't, and `SetEventWaitTracking(false)`
+    /// drops the reads still waiting.
+    ///
+    /// The application is named as in [`crate::util::mac::WindowList`]. If it
+    /// never asks, nothing is answered. A menu is never pulled down at a
+    /// request, as the application is then in the Menu Manager's
+    /// `_MenuSelect`: use [`EmulatorCommand::ReadMenuBar`] for that.
+    ReadAtNextRequest {
+        application: String,
+        what: GuestRead,
+    },
     /// Looks for bytes from an address on: answered by
     /// [`EmulatorEvent::MemorySearchResult`]
     MemorySearch {
