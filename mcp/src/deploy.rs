@@ -7,8 +7,9 @@
 //! emulator has: the guest caches an HFS volume, so one in use isn't to be
 //! written.
 //!
-//! Nothing here deletes or overwrites: a run folder is new, and its disk is a
-//! copy of the base.
+//! Nothing here overwrites: a run folder is new, and its disk is a copy of the
+//! base. The only thing removed is a [`Scratch`] folder, which is the one it
+//! made itself, when it is dropped.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -111,6 +112,98 @@ impl Hfsutils {
         unmounted?;
         Ok(name)
     }
+
+    /// Copies the data fork of the file at `path` of the disk image to
+    /// `home/file`, as it is. Unmounting writes the volume, so `disk` is to be
+    /// a copy, not an image that a guest has open.
+    ///
+    /// `home` is a folder to keep hfsutils' state in.
+    fn copy_out(&self, disk: &Path, path: &str, home: &Path) -> Result<PathBuf> {
+        let out = home.join("file");
+        self.run("hmount", home, &[disk.as_os_str()])?;
+        let copied = self.run(
+            "hcopy",
+            home,
+            &["-r".as_ref(), path.as_ref(), out.as_os_str()],
+        );
+        let unmounted = self.run("humount", home, &[]);
+        copied.with_context(|| format!("no file {path:?} on the disk"))?;
+        unmounted?;
+        Ok(out)
+    }
+}
+
+/// A folder made new, which is removed with what is in it when this is
+/// dropped. It is the folder [`new_run_dir`] just made, so nothing else is in
+/// it, and it is the only thing in this module that is ever removed.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    /// A new folder in `parent`, named as for [`new_run_dir`]
+    pub fn new(parent: &Path, label: &str) -> Result<Self> {
+        new_run_dir(parent, label).map(Self)
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A file read from a disk image
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileRead {
+    /// The data fork, as text: MacRoman, with the carriage returns that end a
+    /// line on a Mac as newlines
+    pub text: String,
+    /// Whether the file was longer than the limit, and this is its start
+    pub truncated: bool,
+}
+
+/// The data fork of the file at `path`, a path on the volume that starts with
+/// a colon (`:Folder:File`), read as text up to `max_bytes`.
+///
+/// It is read from a copy of `disk`, which is made and removed again here:
+/// unmounting a volume writes it, and the guest that has the image open
+/// mustn't see that. The guest's changes are in the image only once it has
+/// written them: a program has to flush the volume (`FlushVol`) for a file it
+/// wrote to be there, and the guest has to be paused, as it is between calls.
+pub fn read_file(hfs: &Hfsutils, disk: &Path, path: &str, max_bytes: usize) -> Result<FileRead> {
+    use std::io::Read;
+    // An option to hcopy, not a path
+    if path.is_empty() || path.starts_with('-') {
+        bail!("a path on the volume starts with a colon, as :Folder:File");
+    }
+    let parent = disk.parent().context("the disk image has no folder")?;
+    let work = Scratch::new(parent, "read")?;
+    let copy = work.join("disk.img");
+    copy_new(disk, &copy)?;
+    let out = hfs.copy_out(&copy, path, &work)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&out)
+        .with_context(|| format!("opening the copy of {path:?}"))?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
+    Ok(FileRead {
+        text: macroman_to_utf8(&bytes).replace('\r', "\n"),
+        truncated,
+    })
 }
 
 /// The name of the file in a MacBinary file: a length byte at offset 1, and
@@ -226,31 +319,9 @@ pub fn deploy(
 mod tests {
     use super::*;
 
-    /// A new folder to work in, removed when dropped. It is the folder
-    /// `new_run_dir` just made for this test, so nothing else is in it.
-    struct Scratch(PathBuf);
-
-    impl std::ops::Deref for Scratch {
-        type Target = PathBuf;
-        fn deref(&self) -> &PathBuf {
-            &self.0
-        }
-    }
-
-    impl AsRef<Path> for Scratch {
-        fn as_ref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
+    /// A new folder to work in, removed when dropped
     fn scratch(name: &str) -> Scratch {
-        Scratch(new_run_dir(&std::env::temp_dir().join("snow-mcp-tests"), name).unwrap())
+        Scratch::new(&std::env::temp_dir().join("snow-mcp-tests"), name).unwrap()
     }
 
     /// A MacBinary file of a file with this name, in MacRoman
@@ -481,5 +552,94 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("build"), "{err}");
+    }
+
+    /// An hfsutils that has one file, `:Report`, with this content, and says
+    /// there is none other
+    fn fake_reader(dir: &Path, content: &[u8]) -> Hfsutils {
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let content_file = dir.join("content");
+        std::fs::write(&content_file, content).unwrap();
+        let hcopy = format!(
+            "[ \"$1\" = -r ] && [ \"$2\" = :Report ] && exec cp {content_file:?} \"$3\"\n\
+             echo 'no such file' >&2\nexit 1"
+        );
+        for (name, body) in [
+            ("hmount", "exit 0"),
+            ("humount", "exit 0"),
+            ("hcopy", &hcopy),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Hfsutils::in_dir(bin)
+    }
+
+    /// A folder with a disk image in a run folder of its own, and an hfsutils
+    /// that reads `content`
+    fn reader(name: &str, content: &[u8]) -> (Scratch, Hfsutils, PathBuf) {
+        let dir = scratch(name);
+        let hfs = fake_reader(&dir, content);
+        let run = dir.join("run");
+        std::fs::create_dir(&run).unwrap();
+        let disk = run.join("hdd0.img");
+        std::fs::write(&disk, "disk").unwrap();
+        (dir, hfs, disk)
+    }
+
+    /// What is in the run folder: only the disk, if nothing was left behind
+    fn left_in_run_folder(disk: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(disk.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_is_read_as_mac_text() {
+        // \x8E is e acute in MacRoman; a Mac ends a line with a carriage return
+        let (_dir, hfs, disk) = reader("readfile", b"line one\rcaf\x8E\r");
+        let read = read_file(&hfs, &disk, ":Report", 1000).unwrap();
+        assert_eq!(
+            read,
+            FileRead {
+                text: "line one\ncaf\u{e9}\n".to_string(),
+                truncated: false
+            }
+        );
+        // The copy is gone, and the disk is as it was
+        assert_eq!(left_in_run_folder(&disk), ["hdd0.img"]);
+        assert_eq!(std::fs::read_to_string(&disk).unwrap(), "disk");
+    }
+
+    #[test]
+    fn a_long_file_is_cut() {
+        let (_dir, hfs, disk) = reader("readlong", b"line one\rline two\r");
+        let read = read_file(&hfs, &disk, ":Report", 4).unwrap();
+        assert_eq!((read.text.as_str(), read.truncated), ("line", true));
+        // Exactly the limit isn't cut
+        let read = read_file(&hfs, &disk, ":Report", 19).unwrap();
+        assert!(!read.truncated);
+    }
+
+    #[test]
+    fn a_missing_file_is_said() {
+        let (_dir, hfs, disk) = reader("readmissing", b"x");
+        let err = read_file(&hfs, &disk, ":Nope", 1000).unwrap_err();
+        assert!(format!("{err:#}").contains("no file \":Nope\""), "{err:#}");
+        assert_eq!(left_in_run_folder(&disk), ["hdd0.img"]);
+    }
+
+    #[test]
+    fn a_path_that_is_an_option_is_refused() {
+        let (_dir, hfs, disk) = reader("readoption", b"x");
+        for path in ["", "-r", "--help"] {
+            assert!(read_file(&hfs, &disk, path, 1000).is_err(), "{path:?}");
+        }
+        assert_eq!(left_in_run_folder(&disk), ["hdd0.img"]);
     }
 }

@@ -20,6 +20,10 @@ const MAX_CYCLES: u64 = 5_000_000_000;
 /// The cycles a wait for an application's next event request takes by default
 const REQUEST_BUDGET: u64 = 200_000_000;
 
+/// The bytes `read_file` returns by default, and at most
+const DEFAULT_READ_BYTES: u64 = 64 * 1024;
+const MAX_READ_BYTES: u64 = 1024 * 1024;
+
 /// The server: at most one Mac, which `boot` replaces
 #[derive(Default)]
 pub struct Server {
@@ -38,6 +42,7 @@ impl Server {
             "boot" => self.boot(args),
             "deploy" => self.deploy(args),
             "state" => self.state(args),
+            "read_file" => self.read_file(args),
             "wait_idle" => self.wait_idle(args),
             "choose_menu" => {
                 let (menu, item) = (str_arg(args, "menu")?, str_arg(args, "item")?);
@@ -170,6 +175,29 @@ impl Server {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// A text file of the boot disk, which the program has flushed to it
+    fn read_file(&mut self, args: &Value) -> Result<ToolResult> {
+        let path = str_arg(args, "path")?;
+        let max = args
+            .get("max_bytes")
+            .map(|v| v.as_u64().context("max_bytes is a number of bytes"))
+            .transpose()?
+            .map_or(DEFAULT_READ_BYTES, |n| n.min(MAX_READ_BYTES)) as usize;
+        let disk = self
+            .driver()?
+            .disk()
+            .context("the Mac has no boot disk")?
+            .to_owned();
+        let hfs =
+            std::env::var_os("SNOW_MCP_HFSUTILS").map_or_else(Hfsutils::default, Hfsutils::in_dir);
+        let read = deploy::read_file(&hfs, &disk, path, max)?;
+        let mut text = read.text;
+        if read.truncated {
+            text.push_str(&format!("\n[cut at {max} bytes]"));
+        }
+        Ok(ToolResult::text(text))
     }
 
     fn state(&mut self, args: &Value) -> Result<ToolResult> {
@@ -390,6 +418,22 @@ fn specs() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "read_file",
+            description: "A text file on the Mac's boot disk: how a program gets results out. Give the \
+                path from the top of the volume, with colons, as `:Folder:File`. The program has to \
+                have written the file and flushed the volume (`FlushVol`) before: what the guest still \
+                caches isn't on the disk. It is read from a copy of the disk image, so the running Mac \
+                isn't touched, and is returned as text (MacRoman, a carriage return as a newline). \
+                Needs hfsutils, as deploy does.".into(),
+            schema: object(
+                &json!({
+                    "path": {"type": "string", "description": "The file's path on the volume, as :Folder:File"},
+                    "max_bytes": {"type": "integer", "description": "Bytes to return at most (default 65536, at most 1048576)"},
+                }),
+                &["path"],
+            ),
+        },
+        ToolSpec {
             name: "wait_idle",
             description: format!(
                 "Runs the guest until the application is waiting for input: its requests for events \
@@ -500,6 +544,32 @@ mod tests {
             assert!(names.insert(spec.name));
             assert_eq!(spec.schema["type"], "object");
         }
+    }
+
+    #[test]
+    fn read_file_needs_a_booted_mac_and_a_path() {
+        let mut server = Server::default();
+        let text = |r: &ToolResult| match &r.content[0] {
+            Content::Text(t) => t.clone(),
+            Content::Png(_) => String::new(),
+        };
+        let no_path = server.call("read_file", &json!({}));
+        assert!(
+            text(&no_path).contains("path is a string"),
+            "{}",
+            text(&no_path)
+        );
+        let no_mac = server.call("read_file", &json!({"path": ":Report"}));
+        assert!(
+            text(&no_mac).contains("no Mac is booted"),
+            "{}",
+            text(&no_mac)
+        );
+        let bad_max = server.call(
+            "read_file",
+            &json!({"path": ":Report", "max_bytes": "a lot"}),
+        );
+        assert!(text(&bad_max).contains("max_bytes"), "{}", text(&bad_max));
     }
 
     #[test]

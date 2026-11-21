@@ -102,6 +102,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
+| `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
 | `choose_menu` | A menu item by name, `apple` for the Apple menu. |
 | `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
@@ -244,9 +245,6 @@ Not done, in rough order of what a development loop would want next:
   directly, as the `Raytracer` sample does, never asks for an event, so `deploy` reports a failure
   although the program launched. An option to return the windows instead, or to run for a fixed
   number of cycles, would cover it.
-- **Getting results out.** A program that writes a file (as the mac-tests testers do) leaves it
-  in the run folder's disk image, which the guest caches until a shutdown or a flush. Reading it
-  with `hcopy` after a clean shutdown is safe; reading while the guest runs isn't.
 - **Output and exit status** as LaunchAPPL gives them, over its serial protocol, which wants
   `LaunchAPPLServer` in the guest and a host end for Snow's serial bridge.
 - **No reboot:** a floppy image with the program, inserted into the running Mac
@@ -332,6 +330,8 @@ that `state` reads:
   Quit Cmd-Q) and Edit;
 - Settings...: a modal dialog with an edit field "Name" and a check box "Shout" (the name is shown
   in capitals); OK keeps the changes, Cancel doesn't;
+- File/Save Report, which writes the state as text to the file "LoopTest Report" at the top of the
+  volume and flushes the volume (`FlushVol`): see [Getting results out](#getting-results-out);
 - About: an alert;
 - a Test menu to make it fail: "Illegal Instruction" (an `illegal` instruction), "Hang" (a loop
   that never asks for an event), "Bus Error" (a read at an unmapped address, `0xF1FFFFFF`) and
@@ -413,6 +413,36 @@ its update events were fixed; it isn't covered live, only by the unit tests.
 This is said only when a wait times out. The loop doesn't stop on its own when the guest crashes:
 `run` goes on, and a crash between two calls is found at the next `wait_idle` or `state`.
 
+## Getting results out
+
+A program tells the host what it did by writing a text file and flushing the volume, and the
+`read_file` tool returns it, with no shutdown and no code in the guest beyond the program's own.
+
+`read_file` takes a path from the top of the volume, `:Folder:File`, and an optional `max_bytes`
+(64 KiB by default, 1 MiB at most). It returns the file's data fork as text: MacRoman decoded, and
+the carriage return that ends a Mac line as a newline. A file that is longer is cut, and says so.
+
+How it is safe: the guest has the disk image open and caches the volume, and hfsutils writes the
+volume when it unmounts (`humount`). So the tool never opens the live image. It clones it (`cp -c`,
+which costs no space on APFS), reads the file from the clone with `hcopy -r`, and removes the clone
+(the only thing the server removes, and only the folder it just made: `Scratch` in
+`mcp/src/deploy.rs`). The guest is paused between calls, so the image isn't changing while it is
+cloned.
+
+What the program has to do: write the file and call `FlushVol` on the volume. Only then is the file
+in the image. LoopTest's Save Report does `HCreate`, `HOpen`, `FSWrite`, `FSClose` and `FlushVol`.
+Without the flush the file may be missing or stale; the tool can't tell which.
+
+Checked live with LoopTest: on a probe, the file was on a clone of the run's disk as soon as Save
+Report returned, with the Mac still running. Through the tool, after two increments and "snow" in
+Settings, `read_file` of `:LoopTest Report` returned `LoopTest`, `count=2`, `name=snow` and
+`shout=0`, one to a line. Before Save Report the tool said there was no such file; `max_bytes` 12
+gave `LoopTest\ncou` and "[cut at 12 bytes]"; a path that starts with `-` is refused (it would be
+taken for an option); and the run folder held only `hdd0.img` and `pram` afterwards.
+
+Not done: a file the guest hasn't flushed, binary files or the resource fork (it is the data fork,
+as text), writing a file to the guest, and a program's output or exit status apart from a file.
+
 ## Test setup
 
 The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 MB, System 7.5). Its
@@ -483,8 +513,8 @@ rest is coverage that can grow as programs need it.
   and only the illegal instruction, the bus error and the address error have been tried. The loop
   doesn't stop when the guest crashes, a hang can't be told from work done without asking, and a
   system error that shows a bomb isn't recognised.
-- No exit status or program output. Files a program writes stay in the guest's disk cache until a
-  shutdown, so they can only be read with `hcopy` after a clean one.
+- No exit status or program output, except in a file the program writes and flushes
+  ([Getting results out](#getting-results-out)). A file it doesn't flush may not be on the disk.
 - No debugger: registers, memory, breakpoints, trap history.
 
 **Deploy and launch**
@@ -535,8 +565,7 @@ In rough order:
    crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
-   the items under [The deploy loop](#the-deploy-loop): results out, output and exit status, no
-   reboot.
+   the items under [The deploy loop](#the-deploy-loop): output and exit status, no reboot.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
    window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for

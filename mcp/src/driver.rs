@@ -92,6 +92,8 @@ pub struct Driver {
     answers: Answers,
     /// The cycle of the last input
     last_input: u64,
+    /// The disk the Mac booted from
+    disk: Option<PathBuf>,
     pub model: MacModel,
 }
 
@@ -135,8 +137,14 @@ impl Driver {
             last_frame: None,
             answers: Answers::default(),
             last_input: 0,
+            disk: config.disks.first().cloned(),
             model,
         })
+    }
+
+    /// The disk image the Mac booted from, which it has open
+    pub fn disk(&self) -> Option<&Path> {
+        self.disk.as_deref()
     }
 
     /// The emulated machine's cycle count

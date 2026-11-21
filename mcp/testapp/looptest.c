@@ -11,6 +11,9 @@
  *  - Settings...: a modal dialog with an edit field "Name" and a check box
  *    "Shout" (the name is shown in capitals); OK keeps the changes
  *  - About: an alert
+ *  - File/Save Report: writes the state as text to the file "LoopTest Report"
+ *    at the top of the startup volume, and flushes the volume, so that it is
+ *    on the disk when the call returns
  *  - Test menu: Illegal Instruction, Bus Error and Address Error (system
  *    errors), and Hang (a loop that never asks for an event), to see how the
  *    loop shows a failure
@@ -29,6 +32,7 @@
 #include <Controls.h>
 #include <ControlDefinitions.h>
 #include <Devices.h>
+#include <Files.h>
 #include <NumberFormatting.h>
 #include <ToolUtils.h>
 
@@ -111,6 +115,52 @@ static void DrawContents(WindowPtr w)
     EndUpdate(w);
 }
 
+/* Appends the C string `s` to the Pascal string `dst` */
+static void AppendC(Str255 dst, const char *s)
+{
+    Str255 p;
+    short n = 0;
+    while (s[n] && n < 255) {
+        p[n + 1] = s[n];
+        n++;
+    }
+    p[0] = n;
+    AppendP(dst, p);
+}
+
+/* The state as text, one "name=value" to a line, in a file at the top of the
+   startup volume: the way a program gets results out */
+static void SaveReport(void)
+{
+    static const unsigned char name[] = "\pLoopTest Report";
+    Str255 text, number;
+    short volume, file;
+    long length;
+
+    text[0] = 0;
+    AppendC(text, "LoopTest\rcount=");
+    NumToString(gCount, number);
+    AppendP(text, number);
+    AppendC(text, "\rname=");
+    AppendP(text, gName);
+    AppendC(text, "\rshout=");
+    AppendC(text, gShout ? "1" : "0");
+    AppendC(text, "\r");
+
+    if (GetVol(NULL, &volume) != noErr)
+        return;
+    /* The file may be there from before */
+    HDelete(volume, fsRtDirID, name);
+    if (HCreate(volume, fsRtDirID, name, 'ttxt', 'TEXT') != noErr)
+        return;
+    if (HOpen(volume, fsRtDirID, name, fsWrPerm, &file) != noErr)
+        return;
+    length = text[0];
+    FSWrite(file, &length, &text[1]);
+    FSClose(file);
+    FlushVol(NULL, volume);
+}
+
 static void Reset(void)
 {
     gCount = 0;
@@ -165,7 +215,9 @@ static void DoMenu(long choice)
             Reset();
         else if (item == 2)
             DoSettings();
-        else if (item == 4)
+        else if (item == 3)
+            SaveReport();
+        else if (item == 5)
             gDone = true;
         break;
     case kEditMenu:
@@ -248,7 +300,7 @@ static void MakeMenus(void)
 
     AppendMenu(apple, "\pAbout LoopTest...;(-");
     AppendResMenu(apple, 'DRVR');
-    AppendMenu(file, "\pReset Counter/R;Settings.../,;(-;Quit/Q");
+    AppendMenu(file, "\pReset Counter/R;Settings.../,;Save Report/S;(-;Quit/Q");
     AppendMenu(edit, "\pUndo/Z;(-;Cut/X;Copy/C;Paste/V;Clear");
     InsertMenu(apple, 0);
     InsertMenu(file, 0);
