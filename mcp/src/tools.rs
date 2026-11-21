@@ -52,6 +52,8 @@ impl Server {
             "read_file" => self.read_file(args),
             "wait_for" => self.wait_for(args),
             "launch" => self.launch(args),
+            "save_state" => self.save_state(args),
+            "load_state" => self.load_state(args),
             "wait_idle" => self.wait_idle(args),
             "choose_menu" => {
                 let (menu, item) = (str_arg(args, "menu")?, str_arg(args, "item")?);
@@ -133,7 +135,7 @@ impl Server {
         // The old machine goes first: it holds its disks and PRAM
         self.driver = None;
         let driver = Driver::boot(config)?;
-        let model = format!("{:?}", driver.model);
+        let model = driver.model.clone();
         self.driver = Some(driver);
         Ok(model)
     }
@@ -214,6 +216,42 @@ impl Server {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Saves the Mac as it is, memory and disk, to a new file
+    fn save_state(&mut self, args: &Value) -> Result<ToolResult> {
+        let path = Path::new(str_arg(args, "path")?);
+        let d = self.driver()?;
+        let started = std::time::Instant::now();
+        let bytes = d.save_state(path)?;
+        Ok(ToolResult::text(
+            json!({
+                "path": path,
+                "bytes": bytes,
+                "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            })
+            .to_string(),
+        ))
+    }
+
+    /// Replaces the Mac with the one in a saved state
+    fn load_state(&mut self, args: &Value) -> Result<ToolResult> {
+        let path = Path::new(str_arg(args, "path")?);
+        if !path.is_file() {
+            bail!("{path:?} isn't a file: save_state makes one");
+        }
+        // The old machine goes first, as for boot
+        self.driver = None;
+        let started = std::time::Instant::now();
+        let driver = Driver::restore(path)?;
+        let model = driver.model.clone();
+        let saved = Driver::state_saved(path).unwrap_or_default();
+        self.driver = Some(driver);
+        Ok(ToolResult::text(format!(
+            "restored a {model} saved {saved} in {:.1} s; it is as it was then, so wait_idle \
+             with settle 20000000 to be sure it is waiting",
+            started.elapsed().as_secs_f64()
+        )))
     }
 
     /// Starts a program on the Mac that is running, without a reboot: the
@@ -541,6 +579,31 @@ fn specs() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "save_state",
+            description: "Saves the Mac as it is, memory, registers and the boot disk's contents, to a \
+                new file at `path` (it never writes over one): a checkpoint to come back to with \
+                load_state. The guest is paused between calls, so it is exactly as it was. The file \
+                is the size of what is in the disk image, compressed (a few MB to tens of MB for a \
+                System 7.5 disk). Save it after the Mac is up, or after SnowLaunch is running, to \
+                get a clean Mac without a reboot.".into(),
+            schema: object(
+                &json!({"path": {"type": "string", "description": "A new file, in a folder that exists"}}),
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "load_state",
+            description: "Replaces the Mac that is running, or none, with the one in a state that \
+                save_state made: memory and disk as they were, so what the programs since then did, \
+                such as the files they wrote, is undone. Its disk is restored to a copy next to the \
+                state file and is removed when the Mac is replaced or the server ends, so the \
+                changes to it aren't kept. Much faster than a boot.".into(),
+            schema: object(
+                &json!({"path": {"type": "string", "description": "A state file made by save_state"}}),
+                &["path"],
+            ),
+        },
+        ToolSpec {
             name: "launch",
             description: "Starts a built program on the Mac that is running, without a reboot (deploy \
                 is a fresh boot, about 10 seconds). The program that is running is quit, with Command-Q, \
@@ -724,6 +787,21 @@ mod tests {
             &json!({"path": ":Report", "max_bytes": "a lot"}),
         );
         assert!(text(&bad_max).contains("max_bytes"), "{}", text(&bad_max));
+    }
+
+    #[test]
+    fn states_need_a_mac_to_save_and_a_file_to_load() {
+        let mut server = Server::default();
+        let text = |r: &ToolResult| match &r.content[0] {
+            Content::Text(t) => t.clone(),
+            Content::Png(_) => String::new(),
+        };
+        let save = server.call("save_state", &json!({"path": "/nonexistent/a.state"}));
+        assert!(text(&save).contains("no Mac is booted"), "{}", text(&save));
+        let load = server.call("load_state", &json!({"path": "/nonexistent/a.state"}));
+        assert!(text(&load).contains("isn't a file"), "{}", text(&load));
+        let none = server.call("load_state", &json!({}));
+        assert!(text(&none).contains("path is a string"), "{}", text(&none));
     }
 
     #[test]

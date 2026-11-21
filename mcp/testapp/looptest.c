@@ -12,8 +12,8 @@
  *    "Shout" (the name is shown in capitals); OK keeps the changes
  *  - About: an alert
  *  - File/Save Report: writes the state as text to the file "LoopTest Report"
- *    at the top of the startup volume, and flushes the volume, so that it is
- *    on the disk when the call returns
+ *    at the top of the startup volume (however the program was started), and
+ *    flushes the volume, so that it is on the disk when the call returns
  *  - Test menu: Illegal Instruction, Bus Error and Address Error (system
  *    errors), and Hang (a loop that never asks for an event), to see how the
  *    loop shows a failure
@@ -33,6 +33,7 @@
 #include <ControlDefinitions.h>
 #include <Devices.h>
 #include <Files.h>
+#include <Gestalt.h>
 #include <NumberFormatting.h>
 #include <ToolUtils.h>
 
@@ -134,6 +135,7 @@ static void SaveReport(void)
 {
     static const unsigned char name[] = "\pLoopTest Report";
     Str255 text, number;
+    SysEnvRec environment;
     short volume, file;
     long length;
 
@@ -147,8 +149,11 @@ static void SaveReport(void)
     AppendC(text, gShout ? "1" : "0");
     AppendC(text, "\r");
 
-    if (GetVol(NULL, &volume) != noErr)
+    /* The startup volume, not the default one: a program started from a
+       floppy has the floppy for its default volume */
+    if (SysEnvirons(curSysEnvVers, &environment) != noErr)
         return;
+    volume = environment.sysVRefNum;
     /* The file may be there from before */
     HDelete(volume, fsRtDirID, name);
     if (HCreate(volume, fsRtDirID, name, 'ttxt', 'TEXT') != noErr)

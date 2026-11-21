@@ -11,7 +11,7 @@ libc = "0.2"
 log = "0.4.27"
 png = "0.17.16"
 serde_json = "1.0.140"
-snow_core = { version = "1.6.0", path = "../core", features = ["mmap"] }
+snow_core = { version = "1.6.0", path = "../core", features = ["mmap", "savestates"] }
 
 [lints]
 workspace = true

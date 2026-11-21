@@ -101,6 +101,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 |---|---|
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). A program that runs but never waits for input is a result (`idle: false`, why, the windows), not an error. |
 | `launch` | Starts a program on the Mac that is running, without a reboot, from a floppy: see [Starting a program without a reboot](#starting-a-program-without-a-reboot). |
+| `save_state`, `load_state` | A checkpoint of the whole Mac, memory and disk, to a new file, and back to it: see [Saving and restoring the Mac](#saving-and-restoring-the-mac). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls with their `kind`, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
@@ -356,10 +357,63 @@ instance. The tests (`make_floppy`: size, call order, a program too big, an exis
 need a Mac.
 
 What a launch isn't: a fresh disk. What the last program wrote stays, as does PRAM, so a program
-that leaves a file behind can change the next run, which `deploy` can't. Not checked: a program
+that leaves a file behind can change the next run, which `deploy` can't. [Saving and
+restoring](#saving-and-restoring-the-mac) the Mac with SnowLaunch up gives one: `load_state`, then
+`launch`.
+
+Also: **a program that `launch` starts has the floppy for its default volume**, where one that
+`deploy` starts has the startup disk (it runs from Startup Items). A program that writes to the
+default volume wrote to the write-protected floppy and failed. LoopTest's Save Report did, and
+reported nothing; it now names the startup volume, from `SysEnvirons`, which is right either way.
+Not checked: a program
 that asks to save changes when it gets Command-Q (it would wait out the quit, then be forced), a
 program of more than 800K, another screen size or system version (for Force Quit), System 6,
 `launch` with a program whose name isn't ASCII, and two launches of different programs in a row.
+
+## Saving and restoring the Mac
+
+`save_state` writes the whole Mac, its memory, CPU and devices, and the contents of its boot disk,
+to a new file; `load_state` replaces the Mac that is running with the one in a file. It uses Snow's
+`savestates` feature (the `savestates` feature of `snow_core`, which the server now builds with).
+The guest is paused between calls, so a state is exactly what the Mac was.
+
+What matters about it:
+- **The disk is in the state.** The file holds the SCSI disk's bytes (zstd-compressed) as well as
+  the machine, so memory and disk can't disagree after a restore, which they would if the file
+  only said where the disk is. A restore writes the disk to a copy.
+- **That copy is next to the state file**, in a folder `restored-<time>-<pid>-<n>` that the server
+  removes when the Mac is replaced or the server ends (`Scratch`, as for the clones that
+  `read_file` makes). So what the restored Mac does to its disk isn't kept, and `read_file`,
+  `launch` and the others use the copy. Killing the server with a signal it can't handle leaves the
+  folder, about 250 MB.
+- **Nothing is written over.** `save_state` refuses a path that exists, and one with no folder.
+  `load_state` of something that isn't a file says so.
+- The state's header has a screenshot, the model and the time (`load_state` says when it was saved).
+
+Cost, on the Quadra 700 with a 250 MB System 7.5 disk: a save takes about 7 s (it compresses the
+whole disk image) and the file is about 14.7 MB; a load takes 1.1 s, against about 10 s for a boot.
+
+The use it is for is a **clean slate without a reboot**: `deploy` SnowLaunch once, `save_state`,
+and for each run of a program `load_state` of that, then `launch`. Each run then starts with the
+disk and memory the baseline had, which `launch` alone can't do (what the last program wrote stays).
+
+Checked live over the MCP protocol:
+- with LoopTest: two increments gave "Count: 2" and Save Report wrote `count=2`; after a save, three
+  more increments gave "Count: 5" and the report said `count=5`; `load_state` gave "Count: 2" again,
+  the report read `count=2` again (the disk was restored, not only memory), and the program went on
+  working ("Count: 3" after another increment); a second save made a second file; saving over the
+  first was refused and loading a missing file said so; and the restored-disk folder was gone when
+  the server ended;
+- the baseline use: a baseline saved with SnowLaunch up, then twice `launch` LoopTest, increment,
+  Save Report (the report is there), `load_state` baseline (the report is gone): 2.6 s for a launch
+  and 1.1 s for the load.
+
+Not checked, or not done: a state with a floppy in the drive (SnowLaunch has ejected it, as it does
+after each program), a Mac with a second SCSI disk (only the first image's copy is tracked for
+`read_file`), another model, a state written by another build of Snow (the header has the Snow
+version, and the load rejects a different file version, but a changed device model isn't
+detected), keeping a restored disk's changes, and a faster save (one that only writes what has
+changed since a base).
 
 ## Building Retro68
 
@@ -672,7 +726,9 @@ rest is coverage that can grow as programs need it.
 - `wait_for` waits for a window title or an item's value or text ([Waiting for a condition](#waiting-for-a-condition)),
   but there is no assertion that fails at once: a check of the state now, without waiting, is still
   `state` and a comparison by hand. Nothing says a condition is not true, with no wait.
-- No save and load of guest state, although Snow's `savestates` feature exists.
+- `save_state` and `load_state` checkpoint the whole Mac ([Saving and restoring the Mac](#saving-and-restoring-the-mac)).
+  A save takes about 7 s, which is too slow to do for every step; a state is the boot disk's
+  contents and memory only, and nothing else of the machine has been tried.
 - Run folders accumulate: the server never deletes them, by design.
 
 ## What's next
@@ -685,8 +741,7 @@ In rough order:
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **More tools for the control surface.** Save and load state (the `savestates` feature), and the
-   debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
+3. **More tools for the control surface.** The debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
    (a bomb alert, or a bus error), instead of the diagnosis at a timeout. `snow-drive` could become a thin command-line client of the
    crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.

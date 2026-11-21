@@ -15,6 +15,7 @@ use snow_core::emulator::comm::{
     EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver, EmulatorSpeed,
     EventWaits, GuestRead,
 };
+use snow_core::emulator::save::load_state_header;
 use snow_core::keymap::{KeyEvent, Keymap};
 use snow_core::mac::MacModel;
 use snow_core::renderer::DisplayBuffer;
@@ -22,6 +23,7 @@ use snow_core::tickable::Tickable;
 use snow_core::util::mac::{Menu, MenuBar, Rect, Window, WindowList};
 
 use crate::condition::Condition;
+use crate::deploy::Scratch;
 use crate::diagnosis::diagnose;
 use crate::keys;
 
@@ -122,7 +124,10 @@ pub struct Driver {
     last_input: u64,
     /// The disk the Mac booted from
     disk: Option<PathBuf>,
-    pub model: MacModel,
+    pub model: String,
+    /// The folder a restored state's disk is in, which is removed when the
+    /// driver is: after the emulator, which has the disk open
+    restored: Option<Scratch>,
 }
 
 impl Driver {
@@ -149,11 +154,29 @@ impl Driver {
         if let Some(pram) = &config.pram {
             emu.persist_pram(pram);
         }
+        for (id, disk) in config.disks.iter().enumerate() {
+            emu.create_cmd_sender()
+                .send(EmulatorCommand::ScsiAttachHdd(id, disk.clone()))?;
+        }
+        Self::running(
+            emu,
+            frames,
+            format!("{model:?}"),
+            config.disks.first().cloned(),
+            None,
+        )
+    }
+
+    /// Sets an emulator going, with the guest's requests for events tracked
+    fn running(
+        emu: Emulator,
+        frames: Arc<Mutex<Option<DisplayBuffer>>>,
+        model: String,
+        disk: Option<PathBuf>,
+        restored: Option<Scratch>,
+    ) -> Result<Self> {
         let cmd = emu.create_cmd_sender();
         let events = emu.create_event_recv();
-        for (id, disk) in config.disks.iter().enumerate() {
-            cmd.send(EmulatorCommand::ScsiAttachHdd(id, disk.clone()))?;
-        }
         cmd.send(EmulatorCommand::SetEventWaitTracking(true))?;
         cmd.send(EmulatorCommand::Run)?;
         cmd.send(EmulatorCommand::SetSpeed(EmulatorSpeed::Uncapped))?;
@@ -165,9 +188,70 @@ impl Driver {
             last_frame: None,
             answers: Answers::default(),
             last_input: 0,
-            disk: config.disks.first().cloned(),
+            disk,
             model,
+            restored,
         })
+    }
+
+    /// Saves the Mac's whole state, memory and disk, to `path`, which is new:
+    /// a state is never written over another. The guest is paused between
+    /// calls, so it is as it was. Returns the size of the file.
+    pub fn save_state(&mut self, path: &Path) -> Result<u64> {
+        if path.exists() {
+            bail!("{path:?} exists: a state is not written over another");
+        }
+        if !path.parent().is_some_and(|dir| dir.is_dir()) {
+            bail!("{path:?} has no folder to be written in");
+        }
+        // The picture goes in its header
+        let screenshot = self.screenshot().ok();
+        self.cmd
+            .send(EmulatorCommand::SaveState(path.to_owned(), screenshot))?;
+        self.tick()?;
+        // The emulator tells a failure to its log, not to us
+        std::fs::metadata(path)
+            .map(|m| m.len())
+            .map_err(|_| anyhow!("{path:?} wasn't written: the server's log says why"))
+    }
+
+    /// A Mac as it was when `path` was saved, running. Its disk is restored to
+    /// a copy in a folder next to the state, which is removed when the
+    /// driver is dropped: what the Mac does to the disk isn't kept.
+    pub fn restore(path: &Path) -> Result<Self> {
+        let header = std::fs::File::open(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|mut f| load_state_header(&mut f))
+            .with_context(|| format!("reading the state {path:?}"))?;
+        let folder = path.parent().context("the state has no folder")?;
+        let restored = Scratch::new(folder, "restored")?;
+        let (emu, frames) = Emulator::load_state(path, &*restored)
+            .with_context(|| format!("restoring the state {path:?}"))?;
+        // The disk the Mac boots from is the first image in the state: the load
+        // wrote it to a file named for its SCSI ID
+        let disk = header
+            .scsi_imgs
+            .iter()
+            .position(|&n| n != 0)
+            .and_then(|id| {
+                let suffix = format!("_{id}.img");
+                std::fs::read_dir(&*restored)
+                    .ok()?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .find(|p| p.to_string_lossy().ends_with(&suffix))
+            });
+        let mut driver =
+            Self::running(emu, frames, header.model.to_string(), disk, Some(restored))?;
+        // A frame, for a screenshot
+        driver.run(POLL)?;
+        Ok(driver)
+    }
+
+    /// When a state was saved, from its header
+    pub fn state_saved(path: &Path) -> Result<String> {
+        let mut f = std::fs::File::open(path)?;
+        Ok(load_state_header(&mut f)?.timestamp.to_string())
     }
 
     /// The disk image the Mac booted from, which it has open
