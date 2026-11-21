@@ -39,7 +39,8 @@ All of this has been checked on a live System 7.5 boot, against screenshots:
 - the "shut down improperly" alert's items, text and bounds;
 - the Finder's full menu bar;
 - About This Macintosh appearing after it was chosen from the Apple menu;
-- a clean shutdown driven entirely by scripted input.
+- a clean shutdown driven entirely by scripted input;
+- `menu:View/by Name`, `menu:apple/About This Macintosh…` and `menu:Special/Shut Down` chosen by name in one run, with no coordinates (this checks the `MB_TOP_SCROLL` offset: computed item rows land on the right item).
 
 ### Menu-open signal and menu item positions
 
@@ -119,30 +120,27 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
 
 In rough order:
 
-1. **Re-run the live check of the menu-open work** (`MB_TOP_SCROLL` is now fixed at `0x14`):
-   `menu:View/by Name`, `menu:apple/About This Macintosh…`, `menu:Special/Shut Down`, all chosen
-   by name without coordinates.
-2. **Make idle and reads specific to a process.** Track event requests per application name, so
+1. **Make idle and reads specific to a process.** Track event requests per application name, so
    a driver can wait until a given application is idle, its own Retro68 app for instance. Let
    `ReadWindowList`/`ReadMenuBar` take an application and answer at that application's next event
    request, so the globals read are that process's. Another option is to find the Process
    Manager's frontmost process.
-3. **Find why the boot-time alert never reads as idle.** It may be update regions an application
+2. **Find why the boot-time alert never reads as idle.** It may be update regions an application
    never handles, or system alerts drawn outside any process.
-4. **Measure work between requests.** Counting the cycles from a request's return to the next
+3. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-5. **Agent-facing control surface.** A long-running headless host, likely an MCP server, built on
+4. **Agent-facing control surface.** A long-running headless host, likely an MCP server, built on
    `snow_core`, that keeps the emulator paused between commands. It would offer: boot,
    window/menu/dialog state, choose a menu item, click a dialog item or control, type, wait until
    idle, save and load state, screenshot as a fallback, plus the debugger (registers, memory,
    breakpoints, trap history). `snow-drive` is the prototype.
-6. **Deploy loop.** Options:
+5. **Deploy loop.** Options:
    - Retro68's `LaunchAPPL` over Snow's serial bridge, with `LaunchAPPLServer` in the guest;
    - a Snow backend for `LaunchAPPL`, modelled on its Mini vMac one;
    - serving the build folder over Snow's AppleTalk/AFP server;
    - hot-swapping the floppy image Retro68 builds.
-7. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
+6. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
    window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
    content no Toolbox structure describes.
