@@ -213,7 +213,17 @@ Checked live:
   A guess, not checked: the loop ignores `updateEvt`, so the console window's update region is
   never cleared and each request finds an update to handle. That would also explain the boot-time
   alert under "What we've learned". `key` with `space` ended it (it quits on `keyDown`): the
-  Finder was then idle and in front.
+  Finder was then idle and in front;
+- `WDEFShell.bin` (the host application of the `WDEF` sample) deployed and went idle after about
+  480M cycles (463 event requests). `state` read its whole menu bar: Apple ("About WDEF
+  Shell..."), File ("New Document Window", "New Rounded Window", "New Custom Window (10-byte
+  stub)", "New Custom Window (code resource)", "Close", "Quit", with their Cmd keys), Edit (all
+  disabled), and System 7's Help and Application menus. It had no windows of its own; the Finder's
+  windows behind it are not listed. `choose_menu` File/"New Custom Window (code resource)" was
+  followed by `wait_idle` (1966 requests in all), and `state` then read one window, "Custom Window
+  (code resource)" at `[20,60,400,260]`, in front. That window is drawn by the sample's own
+  window definition; the `screenshot` shows its custom frame and title bar and the shapes drawn
+  inside, and only pixels say whether the drawing is right. The other File items were not tried.
 
 **Not checked:** an application built from our own source, as only Retro68's samples have been
 deployed; "Quit" in the sample; and the Startup Items launch of an application that wants a
