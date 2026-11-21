@@ -96,6 +96,7 @@ claude mcp add snow -- /path/to/snow/target/release/snow-mcp
 
 | Tool | What |
 |---|---|
+| `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails and says what the windows are. |
@@ -117,7 +118,7 @@ Design points:
 - **No stale answers.** Reads start from an empty slot and a timed-out targeted read is cancelled
   with `CancelPendingReads`, so a late answer can't be taken for the next read's. Events are
   taken off the channel at every step.
-- **Disks:** the server never copies or deletes images. The agent makes a run folder per run.
+- **Disks:** `boot` uses the images it is given, and refuses the pristine ones under `base/`. Only `deploy` makes copies, into a new run folder each time; the server never deletes or overwrites anything.
 - Output is shaped for a model, not a debugger: only what says something, plain menu items as
   strings.
 
@@ -140,6 +141,51 @@ itself):
 Not checked: `click_item` and `key` against a live Mac (only their lookup and key-table tests),
 and any machine but the Quadra 700. The emulator runs about 50M cycles a second here, so a call at
 the 5G limit takes about a minute and a half of wall time.
+
+## The deploy loop
+
+`deploy` takes what Retro68 builds, a MacBinary `.bin`, and runs it:
+
+1. makes a new run folder in `runs_dir`, `<label>-<time>-<pid>-<n>`, which never exists already;
+2. clones the base disk (and PRAM) into it, with `cp -c`, so that it costs no space on APFS;
+3. writes the program into `:System Folder:Startup Items` of the copy with hfsutils (`hmount`,
+   `hcopy -m`, `humount`);
+4. boots the copy, and waits until the program, which the Finder starts at boot, waits for input.
+
+It returns the program's name, which is the `application` for `state` and `wait_idle`, and the
+run folder. This is how LaunchAPPL's Mini vMac backend works too: each launch is a fresh boot.
+Why this first:
+- it needs no code in the guest, and no Retro68 beyond its output;
+- a program that bombs, hangs or corrupts memory is redeployed, which is the usual case when
+  developing for a Mac, with no state to repair;
+- a boot is about 8 seconds, and the base image is never written to.
+
+hfsutils keeps the current volume in `~/.hcwd`; every call here gets `HOME` set to the run
+folder, so that it has its own, and nothing is shared with other scripts or runs. hfsutils is
+looked up on the path, or in the folder named by `SNOW_MCP_HFSUTILS`. It isn't in Homebrew; Retro68
+carries its source: copy `Retro68/hfsutils` to a new folder, `./configure --prefix=…`, `make`, and
+use the programs `hformat`, `hmount`, `hcopy`, `hls`, `humount` from it. Here it is in
+`~/snow/quadra700/tools/hfsutils/bin`.
+
+Checked live: SimpleText, extracted from the test disk with `hcopy -m` as a MacBinary, was
+deployed to a new run folder, started by the Finder, and read as an application with a window
+"untitled 1"; a second deploy made a second folder; the base images were as they were. **Not
+checked:** a program built by Retro68, as it isn't built here yet. Its output is a MacBinary like
+this one, but a Retro68 application is a different program, so the first real one may show
+what's missing (memory partition, 68020 code, the Startup Items launch of an application that
+wants a document).
+
+Not done, in rough order of what a development loop would want next:
+- **Getting results out.** A program that writes a file (as the mac-tests testers do) leaves it
+  in the run folder's disk image, which the guest caches until a shutdown or a flush. Reading it
+  with `hcopy` after a clean shutdown is safe; reading while the guest runs isn't.
+- **Output and exit status** as LaunchAPPL gives them, over its serial protocol, which wants
+  `LaunchAPPLServer` in the guest and a host end for Snow's serial bridge.
+- **No reboot:** a floppy image with the program, inserted into the running Mac
+  (`InsertFloppy`), then started through the Finder. It keeps guest state and saves 8 seconds, but
+  relies on Finder behaviour, and a crash still means a reboot.
+- A launch of other kinds: a document opened with the program, a System 6 disk (no Startup Items:
+  put the program at the root and start it by name).
 
 ## Test setup
 
@@ -193,11 +239,10 @@ In rough order:
    debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
    (a bomb alert, or a bus error). `snow-drive` could become a thin command-line client of the
    crate's `Driver`.
-4. **Deploy loop.** Options:
-   - Retro68's `LaunchAPPL` over Snow's serial bridge, with `LaunchAPPLServer` in the guest;
-   - a Snow backend for `LaunchAPPL`, modelled on its Mini vMac one;
-   - serving the build folder over Snow's AppleTalk/AFP server;
-   - hot-swapping the floppy image Retro68 builds.
+4. **Build and deploy a real Retro68 application.** Build the toolchain, make an application that
+   shows a window and a dialog, and drive it with the tools. What a Retro68 program needs that
+   SimpleText doesn't will show here. Then the items under [The deploy loop](#the-deploy-loop):
+   results out, output and exit status, no reboot.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
    window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for

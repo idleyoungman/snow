@@ -2,11 +2,12 @@
 //! what it shows, give it input, wait for it to settle.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use crate::deploy::{self, Hfsutils, STARTUP_ITEMS};
 use crate::driver::{BootConfig, Driver, Timeout, check_not_base};
 use crate::keys;
 use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
@@ -35,6 +36,7 @@ impl Server {
     fn dispatch(&mut self, name: &str, args: &Value) -> Result<ToolResult> {
         match name {
             "boot" => self.boot(args),
+            "deploy" => self.deploy(args),
             "state" => self.state(args),
             "wait_idle" => self.wait_idle(args),
             "choose_menu" => {
@@ -104,16 +106,70 @@ impl Server {
             rom: PathBuf::from(str_arg(args, "rom")?),
             disks,
             pram,
-            ram_mb: args.get("ram_mb").and_then(Value::as_u64).unwrap_or(32) as usize,
+            ram_mb: ram_mb(args),
         };
+        let model = self.start(&config)?;
+        Ok(ToolResult::text(format!(
+            "booted a {model}; wait_idle with settle 20000000 to let startup finish"
+        )))
+    }
+
+    /// Boots a machine, which replaces the one that is running
+    fn start(&mut self, config: &BootConfig) -> Result<String> {
         // The old machine goes first: it holds its disks and PRAM
         self.driver = None;
-        let driver = Driver::boot(&config)?;
-        let model = driver.model;
+        let driver = Driver::boot(config)?;
+        let model = format!("{:?}", driver.model);
         self.driver = Some(driver);
-        Ok(ToolResult::text(format!(
-            "booted a {model:?}; wait_idle with settle 20000000 to let startup finish"
-        )))
+        Ok(model)
+    }
+
+    /// Installs a built program on a fresh copy of a base disk, in a new run
+    /// folder, boots it, and waits for the program to be idle: it is started
+    /// by the Finder, as a Startup Item
+    fn deploy(&mut self, args: &Value) -> Result<ToolResult> {
+        let hfs =
+            std::env::var_os("SNOW_MCP_HFSUTILS").map_or_else(Hfsutils::default, Hfsutils::in_dir);
+        let deployed = deploy::deploy(
+            &hfs,
+            Path::new(str_arg(args, "runs_dir")?),
+            opt_str(args, "label").unwrap_or("deploy"),
+            Path::new(str_arg(args, "base_disk")?),
+            opt_str(args, "base_pram").map(Path::new),
+            Path::new(str_arg(args, "app")?),
+            opt_str(args, "folder").unwrap_or(STARTUP_ITEMS),
+        )?;
+        let config = BootConfig {
+            rom: PathBuf::from(str_arg(args, "rom")?),
+            disks: vec![deployed.disk.clone()],
+            pram: deployed.pram.clone(),
+            ram_mb: ram_mb(args),
+        };
+        self.start(&config)?;
+        let mut report = Map::new();
+        report.insert("application".into(), json!(deployed.application));
+        report.insert("run_dir".into(), json!(deployed.run_dir));
+        report.insert("disk".into(), json!(deployed.disk));
+        let budget = cycles_arg(args, "budget", Some(3_000_000_000))?;
+        let d = self.driver()?;
+        // Not idle until the application has started and waits for input
+        match d.until_idle(20_000_000, budget, Some(&deployed.application)) {
+            Ok(idle) => {
+                report.insert("idle_after_cycles".into(), json!(d.cycles()));
+                report.insert("requests".into(), json!(idle.requests));
+                Ok(ToolResult::text(Value::Object(report).to_string()))
+            }
+            Err(e) if e.downcast_ref::<Timeout>().is_some() => {
+                // The Finder's windows say whether it started, and what stands in the way
+                let state = state_json(d, None, REQUEST_BUDGET, true, false)
+                    .unwrap_or_else(|e| format!("(state unreadable: {e:#})"));
+                Ok(ToolResult::error(format!(
+                    "{e}; deployed to {} and booted; the windows are {state}",
+                    deployed.run_dir.display()
+                )))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn state(&mut self, args: &Value) -> Result<ToolResult> {
@@ -219,6 +275,10 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     opt_str(args, key).with_context(|| format!("{key} is a string, and required"))
 }
 
+fn ram_mb(args: &Value) -> usize {
+    args.get("ram_mb").and_then(Value::as_u64).unwrap_or(32) as usize
+}
+
 fn bool_arg(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
@@ -284,6 +344,31 @@ fn specs() -> Vec<ToolSpec> {
                     "ram_mb": {"type": "integer", "description": "RAM size in MB (default 32)"},
                 }),
                 &["rom", "disks"],
+            ),
+        },
+        ToolSpec {
+            name: "deploy",
+            description: "Gets a built program onto a Mac and runs it: makes a new run folder in `runs_dir` \
+                with a copy of `base_disk` (and `base_pram`), installs the MacBinary `app` (what Retro68 \
+                builds, `.bin`) in the Startup Items folder of the copy with hfsutils, boots it, and waits \
+                for the program to start and wait for input. Nothing existing is overwritten or deleted. \
+                Each deploy is a fresh boot, so a program that crashed or hung is redeployed, not repaired. \
+                Returns the program's name, to pass as `application` to state and wait_idle, and the run \
+                folder, where its disk is kept. Needs hfsutils on the path, or in the folder named by the \
+                SNOW_MCP_HFSUTILS environment variable.".into(),
+            schema: object(
+                &json!({
+                    "app": {"type": "string", "description": "Path of the program as MacBinary (.bin)"},
+                    "rom": {"type": "string"},
+                    "base_disk": {"type": "string", "description": "A bootable System 7 disk image to copy"},
+                    "base_pram": {"type": "string", "description": "A PRAM image to copy"},
+                    "runs_dir": {"type": "string", "description": "Folder for the run folders, made if missing"},
+                    "label": {"type": "string", "description": "Part of the run folder's name (default deploy)"},
+                    "folder": {"type": "string", "description": "Folder on the disk to install into (default :System Folder:Startup Items)"},
+                    "ram_mb": {"type": "integer"},
+                    "budget": {"type": "integer", "description": "Cycles to give up after (default 3000000000)"},
+                }),
+                &["app", "rom", "base_disk", "runs_dir"],
             ),
         },
         ToolSpec {
