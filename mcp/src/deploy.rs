@@ -226,9 +226,31 @@ pub fn deploy(
 mod tests {
     use super::*;
 
-    /// A new folder to work in
-    fn scratch(name: &str) -> PathBuf {
-        new_run_dir(&std::env::temp_dir().join("snow-mcp-tests"), name).unwrap()
+    /// A new folder to work in, removed when dropped. It is the folder
+    /// `new_run_dir` just made for this test, so nothing else is in it.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for Scratch {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        Scratch(new_run_dir(&std::env::temp_dir().join("snow-mcp-tests"), name).unwrap())
     }
 
     /// A MacBinary file of a file with this name, in MacRoman

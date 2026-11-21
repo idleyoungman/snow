@@ -234,8 +234,8 @@ Checked live:
 
 **Not checked:** an application built from our own source, as only Retro68's samples have been
 deployed; "Quit" in the sample; and the Startup Items launch of an application that wants a
-document. `cargo test` makes folders in `snow-mcp-tests` in the temporary directory, which it
-leaves.
+document. `cargo test` works in folders under `snow-mcp-tests` in the temporary directory, and
+each test removes its own folder when it ends.
 
 Not done, in rough order of what a development loop would want next:
 - **A deploy that doesn't wait for idle.** A program that polls `Button()` or the keyboard
@@ -357,6 +357,60 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
   update region.
 - **While a menu is pulled down, the Menu Manager changes menus, especially the Apple menu.** An
   occasional read returns `None` then, so drivers retry.
+
+## Gaps in the build and test loop
+
+What is missing for building our own Toolbox programs and testing them here, from the list above
+and from the Retro68 samples. The first three groups decide whether the loop can be trusted; the
+rest is coverage that can grow as programs need it.
+
+**Idle detection**
+- Boot-time alerts never read as idle, and the cause is unknown.
+- `Launcher` never reads as idle; the update-event explanation is a guess, not checked.
+- A program that polls `Button()` or the keyboard, as `Raytracer` does, never asks for an event,
+  so `wait_idle` can't work and `deploy` reports a failure for a program that launched. There is
+  no option to return the windows, or to run a fixed number of cycles, instead.
+- Work between requests isn't measured, so settle times are tuned by hand (2M cycles after input,
+  20M after boot).
+
+**Failures and results**
+- No crash detection: a bomb alert or a bus error isn't recognised, and a crashed program looks
+  like a hang.
+- No exit status or program output. Files a program writes stay in the guest's disk cache until a
+  shutdown, so they can only be read with `hcopy` after a clean one.
+- No debugger: registers, memory, breakpoints, trap history.
+
+**Deploy and launch**
+- No program of our own has been deployed, only Retro68's samples. One that needs a document, a
+  `SIZE` resource or a larger partition may behave differently.
+- Each deploy is a full boot (8 to 10 seconds). The no-reboot route, a floppy image inserted into
+  the running Mac, isn't built.
+- Only the Quadra 700 with System 7.5 has been used. System 6 has no Startup Items folder and
+  needs another launch path.
+- INITs and other non-applications can be installed with `folder`, but not observed:
+  `SystemExtension` booted, and whether it ran couldn't be told.
+
+**Reading the UI**
+- Not read yet: TextEdit fields outside dialogs, List Manager lists, hierarchical and pop-up
+  menus, and the type of a control in an ordinary window.
+- No capture of QuickDraw text or graphics. The Retro68 console's text, `Raytracer`'s "pps" box
+  and the shapes in `WDEFShell`'s window show only in a `screenshot`. It matters for programs we
+  don't control; one of our own can keep its status in a dialog item or a file.
+- `state` lists the running application's windows only, so windows of applications behind it
+  aren't seen.
+- Menu item positions are computed only for menus whose items are all the same height; the Apple
+  menu with icon items needs a walk down the menu.
+
+**Input**
+- `type_text` and `key` assume a US keyboard.
+- Dragging, holding a key down, and mouse events in a drawing area that isn't a control haven't
+  been tried.
+
+**Workflow**
+- No assertions: the agent reads `state` and compares by hand. A tool that waits for a condition,
+  such as a window title or a control value, would shorten that.
+- No save and load of guest state, although Snow's `savestates` feature exists.
+- Run folders accumulate: the server never deletes them, by design.
 
 ## What's next
 
