@@ -8,8 +8,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::condition::Condition;
+use crate::debug;
 use crate::deploy::{self, Hfsutils, STARTUP_ITEMS};
-use crate::driver::{BootConfig, Driver, Timeout, check_not_base};
+use crate::driver::{BootConfig, Driver, Halted, StepTo, Timeout, check_not_base};
 use crate::keys;
 use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
 use crate::summary;
@@ -26,6 +27,12 @@ const LAUNCHER: &str = "SnowLaunch";
 
 /// The fewest cycles between two looks of `wait_for`
 const MIN_POLL: u64 = 100_000;
+
+/// What the debugger returns by default, and at most
+const DEFAULT_MEMORY_BYTES: u64 = 64;
+const MAX_MEMORY_BYTES: u64 = 4096;
+const MAX_INSTRUCTIONS: u64 = 64;
+const MAX_TRAPS: u64 = 500;
 
 /// The bytes `read_file` returns by default, and at most
 const DEFAULT_READ_BYTES: u64 = 64 * 1024;
@@ -52,6 +59,12 @@ impl Server {
             "read_file" => self.read_file(args),
             "wait_for" => self.wait_for(args),
             "launch" => self.launch(args),
+            "registers" => self.registers(),
+            "memory" => self.memory(args),
+            "disassemble" => self.disassemble(args),
+            "breakpoint" => self.breakpoint(args),
+            "cpu" => self.cpu(args),
+            "trap_history" => self.trap_history(args),
             "save_state" => self.save_state(args),
             "load_state" => self.load_state(args),
             "wait_idle" => self.wait_idle(args),
@@ -215,6 +228,209 @@ impl Server {
                 )))
             }
             Err(e) => Err(e),
+        }
+    }
+
+    // ---- The debugger
+
+    /// What to say of a CPU that has stopped: why, where, and what is there
+    fn stopped_text(&mut self, halted: &Halted) -> String {
+        let Some(d) = self.driver.as_mut() else {
+            return halted.to_string();
+        };
+        let regs = d.registers();
+        let mut text = debug::stop_report(halted.cause.as_ref(), halted.cycles, &regs, |a, n| {
+            d.read_memory(a, n)
+        });
+        text.push_str(
+            "the guest doesn't run while it is stopped: look with registers, memory, disassemble, \
+             then cpu resume (and let it run with run or wait_idle), or step\n",
+        );
+        text
+    }
+
+    fn registers(&mut self) -> Result<ToolResult> {
+        let d = self.driver()?;
+        let mut registers = debug::format_registers(&d.registers());
+        let state = d.halted().map_or_else(
+            || "running: paused between calls".to_string(),
+            ToString::to_string,
+        );
+        registers["state"] = json!(state);
+        Ok(ToolResult::text(registers.to_string()))
+    }
+
+    fn memory(&mut self, args: &Value) -> Result<ToolResult> {
+        let d = self.driver()?;
+        let address = debug::parse_address(str_arg(args, "address")?, &d.registers())?;
+        let length =
+            args.get("length")
+                .map(|v| v.as_u64().context("length is a number of bytes"))
+                .transpose()?
+                .map_or(DEFAULT_MEMORY_BYTES, |n| n.min(MAX_MEMORY_BYTES)) as usize;
+        let bytes = d.read_memory(address, length);
+        Ok(ToolResult::text(debug::hex_dump(address, &bytes)))
+    }
+
+    fn disassemble(&mut self, args: &Value) -> Result<ToolResult> {
+        let d = self.driver()?;
+        let regs = d.registers();
+        let address = debug::parse_address(opt_str(args, "address").unwrap_or("pc"), &regs)?;
+        let count = args
+            .get("count")
+            .map(|v| v.as_u64().context("count is a number of instructions"))
+            .transpose()?
+            .map_or(10, |n| n.clamp(1, MAX_INSTRUCTIONS)) as usize;
+        // An instruction is at most 10 bytes: a longer one is no instruction
+        let bytes = d.read_memory(address, count * 10);
+        let lines = debug::disassemble(address, &bytes, count);
+        if lines.is_empty() {
+            bail!("nothing to disassemble at ${address:08X}: it can't be read");
+        }
+        Ok(ToolResult::text(lines.join("\n")))
+    }
+
+    fn breakpoint(&mut self, args: &Value) -> Result<ToolResult> {
+        let action = opt_str(args, "action").unwrap_or("set");
+        let d = self.driver()?;
+        let regs = d.registers();
+        let mut changed = vec![];
+        match action {
+            "set" => {
+                for bp in debug::parse_breakpoints(args, &regs)? {
+                    if d.set_breakpoint(bp)? {
+                        changed.push(debug::describe_breakpoint(&bp));
+                    }
+                }
+            }
+            "clear" => {
+                for bp in debug::parse_breakpoints(args, &regs)? {
+                    if d.clear_breakpoint(bp)? {
+                        changed.push(debug::describe_breakpoint(&bp));
+                    }
+                }
+            }
+            "clear_all" => {
+                for bp in d.breakpoints() {
+                    if d.clear_breakpoint(bp)? {
+                        changed.push(debug::describe_breakpoint(&bp));
+                    }
+                }
+            }
+            "list" => (),
+            other => bail!("no action {other:?}: set, clear, clear_all or list"),
+        }
+        let now: Vec<String> = d
+            .breakpoints()
+            .iter()
+            .map(debug::describe_breakpoint)
+            .collect();
+        Ok(ToolResult::text(
+            json!({"action": action, "changed": changed, "breakpoints": now}).to_string(),
+        ))
+    }
+
+    fn cpu(&mut self, args: &Value) -> Result<ToolResult> {
+        let action = str_arg(args, "action")?;
+        let budget = cycles_arg(args, "budget", Some(50_000_000))?;
+        let d = self.driver()?;
+        match action {
+            "halt" => {
+                d.halt()?;
+                let cycles = d.cycles();
+                return Ok(ToolResult::text(self.stopped_text(&Halted {
+                    cycles,
+                    cause: None,
+                })));
+            }
+            "resume" => {
+                let was = d.resume()?;
+                return Ok(ToolResult::text(if was {
+                    "resumed: the guest runs while a call waits for it (run, wait_idle, ...)"
+                } else {
+                    "the CPU wasn't stopped"
+                }));
+            }
+            "step" => d.step()?,
+            "step_over" | "step_out" => {
+                let to = if action == "step_over" {
+                    StepTo::Over
+                } else {
+                    StepTo::Out
+                };
+                if !d.step_to(to, budget)? {
+                    return Ok(ToolResult::text(format!(
+                        "still running after {budget} cycles: no stop yet. cpu halt stops it."
+                    )));
+                }
+            }
+            other => bail!("no action {other:?}: halt, resume, step, step_over or step_out"),
+        }
+        // Stopped again, by the step or at a breakpoint on the way
+        let halted = d.halted().cloned().unwrap_or(Halted {
+            cycles: d.cycles(),
+            cause: None,
+        });
+        Ok(ToolResult::text(self.stopped_text(&halted)))
+    }
+
+    fn trap_history(&mut self, args: &Value) -> Result<ToolResult> {
+        let action = opt_str(args, "action").unwrap_or("read");
+        let d = self.driver()?;
+        match action {
+            "start" => {
+                d.set_trap_history(true)?;
+                Ok(ToolResult::text(
+                    "recording the system calls (A-line traps) the guest makes; read them with \
+                     action read",
+                ))
+            }
+            "stop" => {
+                d.set_trap_history(false)?;
+                Ok(ToolResult::text("stopped recording"))
+            }
+            "read" => {
+                let now = d.cycles();
+                let history = d
+                    .trap_history()
+                    .context("not recording: start it first, with action start")?;
+                let count = args
+                    .get("count")
+                    .map(|v| v.as_u64().context("count is a number of calls"))
+                    .transpose()?
+                    .map_or(30, |n| n.clamp(1, MAX_TRAPS)) as usize;
+                let filter = opt_str(args, "name").map(str::to_lowercase);
+                let name = |word| snow_core::util::mac::traps::trap_name(word);
+                let matching: Vec<_> = history
+                    .iter()
+                    .filter(|e| {
+                        filter.as_ref().is_none_or(|f| {
+                            name(e.trap).is_some_and(|n| n.to_lowercase().contains(f))
+                        })
+                    })
+                    .collect();
+                let shown = &matching[matching.len().saturating_sub(count)..];
+                let mut out = format!(
+                    "{} calls recorded{}, the last {} shown, oldest first; now is cycle {now}\n",
+                    history.len(),
+                    filter.as_ref().map_or(String::new(), |f| format!(
+                        " ({} with {f:?} in the name)",
+                        matching.len()
+                    )),
+                    shown.len()
+                );
+                for e in shown {
+                    out.push_str(&format!(
+                        "cycle {:>12}  PC=${:08X}  _{} (${:04X})\n",
+                        e.cycles,
+                        e.pc,
+                        name(e.trap).unwrap_or("unknown"),
+                        e.trap
+                    ));
+                }
+                Ok(ToolResult::text(out))
+            }
+            other => bail!("no action {other:?}: start, stop or read"),
         }
     }
 
@@ -426,7 +642,11 @@ impl Tools for Server {
     fn call(&mut self, name: &str, arguments: &Value) -> ToolResult {
         match catch_unwind(AssertUnwindSafe(|| self.dispatch(name, arguments))) {
             Ok(Ok(result)) => result,
-            Ok(Err(e)) => ToolResult::error(format!("{e:#}")),
+            Ok(Err(e)) => match e.downcast_ref::<Halted>() {
+                // A CPU that stopped is told with where, not just that
+                Some(halted) => ToolResult::error(self.stopped_text(halted)),
+                None => ToolResult::error(format!("{e:#}")),
+            },
             Err(_) => {
                 // Not to be trusted after a panic
                 self.driver = None;
@@ -576,6 +796,99 @@ fn specs() -> Vec<ToolSpec> {
                     "max_bytes": {"type": "integer", "description": "Bytes to return at most (default 65536, at most 1048576)"},
                 }),
                 &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "registers",
+            description: "The 68k's registers: PC, SR (and its flags, mode and interrupt mask), D0-D7, \
+                A0-A7 (A7 is the stack pointer in use), and the other stack pointers and VBR, as hex. \
+                The guest is paused between calls, so these are as of the last step. `state` says \
+                whether the CPU is stopped at a breakpoint.".into(),
+            schema: object(&json!({}), &[]),
+        },
+        ToolSpec {
+            name: "memory",
+            description: "A hex dump of the guest's memory, as the CPU sees it (logical addresses), with \
+                `??` for what can't be read. Reading changes nothing. `address` is $hex, 0xhex or \
+                decimal, or a register (pc, sp, a0-a7, d0-d7, usp, isp, vbr), with + or - an offset: \
+                `sp`, `a0+4`, `$B5C`.".into(),
+            schema: object(
+                &json!({
+                    "address": {"type": "string", "description": "$hex, 0xhex, decimal, or a register, with an optional +/- offset"},
+                    "length": {"type": "integer", "description": "Bytes (default 64, at most 4096)"},
+                }),
+                &["address"],
+            ),
+        },
+        ToolSpec {
+            name: "disassemble",
+            description: "Instructions from an address, 68k, one to a line, with the system call an A-line \
+                trap makes (`; _NewWindow`). Default address is the PC.".into(),
+            schema: object(
+                &json!({
+                    "address": {"type": "string", "description": "As for memory (default pc)"},
+                    "count": {"type": "integer", "description": "Instructions (default 10, at most 64)"},
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "breakpoint",
+            description: "Sets, clears or lists breakpoints. When one is hit the CPU stops, and every call \
+                that runs the guest (run, wait_idle, wait_for...) fails with where and why, the \
+                instruction, and the stack, until `cpu resume`. Kinds: `exec` (the PC reaches \
+                `address`, before it runs), `read`, `write`, `access` (a memory access at `address`), \
+                `exception` (a vector, by `exception` name: bus_error, address_error, \
+                illegal_instruction, zero_divide, chk, trapv, privilege_violation, trace, line_a, \
+                line_f, format_error, or its offset), `crash` (the program-going-wrong exceptions \
+                together: bus and address error, illegal instruction, divide by zero, CHK, TRAPV, \
+                privilege violation; set it after the Mac has booted: the ROM probes with bus errors \
+                while it starts), `trap` (a system call by `trap` name, such as NewWindow, or word, \
+                $A913) and `interrupt` (a `level`, 1-7). Action `set` (the default), `clear`, \
+                `clear_all` or `list`.".into(),
+            schema: object(
+                &json!({
+                    "action": {"type": "string", "description": "set (default), clear, clear_all or list"},
+                    "kind": {"type": "string", "description": "exec, read, write, access, exception, crash, trap or interrupt"},
+                    "address": {"type": "string", "description": "For exec, read, write and access: as for memory"},
+                    "exception": {"type": "string", "description": "For exception: a name, or the vector's offset (a number)"},
+                    "trap": {"type": "string", "description": "For trap: a name or the word, $A913"},
+                    "level": {"type": "integer", "description": "For interrupt: 1 to 7"},
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "cpu",
+            description: format!(
+                "Controls the CPU: `halt` stops it, `resume` lets it go on (the guest runs while a call \
+                waits for it: run, wait_idle, ...), `step` runs one instruction, `step_over` runs \
+                to the instruction after a call, `step_out` to the return from the routine it is in. \
+                Each of the three that stop it says where and what is there, as a breakpoint does. \
+                The guest doesn't run between calls, so stopped or not, nothing happens until a call \
+                waits for it. {CYCLES}"
+            ),
+            schema: object(
+                &json!({
+                    "action": {"type": "string", "description": "halt, resume, step, step_over or step_out"},
+                    "budget": {"type": "integer", "description": "For step_over and step_out: cycles to give up after (default 50000000)"},
+                }),
+                &["action"],
+            ),
+        },
+        ToolSpec {
+            name: "trap_history",
+            description: "The system calls (A-line traps) the guest makes, with the routine's name, the PC it \
+                was called from, and the cycle: what a program did, in order. Start recording first \
+                (action `start`, which begins a new history), let the guest run, then `read` the last \
+                `count` calls, only those with `name` in theirs if given; `stop` ends it.".into(),
+            schema: object(
+                &json!({
+                    "action": {"type": "string", "description": "start, stop or read (default)"},
+                    "count": {"type": "integer", "description": "Calls to show (default 30, at most 500)"},
+                    "name": {"type": "string", "description": "Only calls whose name contains this, such as Window"},
+                }),
+                &[],
             ),
         },
         ToolSpec {

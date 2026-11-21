@@ -385,6 +385,7 @@ dispatch! {
         fn cpu_set_vm_pflush_workaround(&mut self, v: bool) -> () { set_vm_pflush_workaround(v) }
         fn cpu_set_pc(&mut self, pc: Address) -> Result<()> { set_pc(pc) }
         fn cpu_get_clr_breakpoint_hit(&mut self) -> bool { get_clr_breakpoint_hit() }
+        fn cpu_take_last_breakpoint(&mut self) -> Option<Breakpoint> { take_last_breakpoint() }
         fn cpu_set_trap_watch(&mut self, traps: &[Word]) -> () { set_trap_watch(traps) }
         fn cpu_take_trap_hit(&mut self) -> Option<Word> { take_trap_hit() }
         fn cpu_read_history(&mut self) -> Option<&[HistoryEntry]> { read_history() }
@@ -1461,6 +1462,45 @@ impl Emulator {
 
     pub fn get_cycles(&self) -> Ticks {
         self.config.cpu_cycles()
+    }
+
+    /// The CPU's registers
+    pub fn registers(&self) -> RegisterFile {
+        self.config.cpu_regs().clone()
+    }
+
+    /// Whether the CPU is running. It isn't after it hit a breakpoint, or was
+    /// stopped.
+    pub const fn is_running(&self) -> bool {
+        self.run
+    }
+
+    /// The breakpoint that was hit last, which the CPU stopped at if it is
+    /// stopped by one. It is taken: a hit is told once.
+    pub fn take_last_breakpoint(&mut self) -> Option<Breakpoint> {
+        self.config.cpu_take_last_breakpoint()
+    }
+
+    /// The breakpoints that are set
+    pub fn breakpoints(&self) -> Vec<Breakpoint> {
+        self.config.cpu_breakpoints().to_vec()
+    }
+
+    /// `len` bytes of memory from the logical address `addr`, as the CPU sees
+    /// them: None for what can't be read, which reading doesn't change
+    pub fn read_memory(&mut self, addr: Address, len: usize) -> Vec<Option<u8>> {
+        (0..len)
+            .map(|i| {
+                self.config
+                    .cpu_inspect_read(addr.wrapping_add(i as Address), false)
+            })
+            .collect()
+    }
+
+    /// The A-line traps the guest has called since the history was switched on
+    /// (`EmulatorCommand::SetSystrapHistory`), oldest first. None if it is off.
+    pub fn systrap_history(&mut self) -> Option<Vec<SystrapHistoryEntry>> {
+        self.config.cpu_read_systrap_history().map(<[_]>::to_vec)
     }
 
     #[cfg(feature = "savestates")]

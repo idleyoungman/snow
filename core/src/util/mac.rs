@@ -22,6 +22,7 @@ pub fn macroman_to_utf8(bytes: &[u8]) -> String {
 mod events;
 mod menu;
 mod resource;
+pub mod traps;
 mod window;
 
 pub use events::{EventState, read_application, read_event_state};

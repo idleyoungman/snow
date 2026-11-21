@@ -101,6 +101,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 |---|---|
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). A program that runs but never waits for input is a result (`idle: false`, why, the windows), not an error. |
 | `launch` | Starts a program on the Mac that is running, without a reboot, from a floppy: see [Starting a program without a reboot](#starting-a-program-without-a-reboot). |
+| `registers`, `memory`, `disassemble`, `breakpoint`, `cpu`, `trap_history` | The debugger: the CPU's registers, memory, instructions, breakpoints (including one that stops the guest when a program crashes), stepping, and the system calls a program makes: see [The debugger](#the-debugger). |
 | `save_state`, `load_state` | A checkpoint of the whole Mac, memory and disk, to a new file, and back to it: see [Saving and restoring the Mac](#saving-and-restoring-the-mac). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls with their `kind`, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
@@ -370,6 +371,102 @@ that asks to save changes when it gets Command-Q (it would wait out the quit, th
 program of more than 800K, another screen size or system version (for Force Quit), System 6,
 `launch` with a program whose name isn't ASCII, and two launches of different programs in a row.
 
+## The debugger
+
+Six tools look into the CPU and stop it. The guest is paused between calls, so what they read is
+exact, and nothing runs until a call that waits for the guest (`run`, `wait_idle`, `wait_for`, an
+input) lets time pass.
+
+| Tool | What |
+|---|---|
+| `registers` | PC, SR with its flags, mode and interrupt mask, D0-D7, A0-A7 (A7 is the stack pointer in use), USP, ISP, MSP and VBR, as hex; and whether the CPU is stopped |
+| `memory` | A hex dump of memory as the CPU sees it (logical addresses), `??` for what can't be read; at most 4 KB |
+| `disassemble` | Instructions from an address (the PC by default), with the system call an A-line trap makes (`; _NewWindow`) |
+| `breakpoint` | Set, clear, clear all, or list. Kinds: `exec`, `read`, `write`, `access`, `exception`, `crash`, `trap`, `interrupt` |
+| `cpu` | `halt`, `resume`, `step`, `step_over`, `step_out` |
+| `trap_history` | `start`, `stop`, `read`: the system calls the program made, by name, with the PC they were called from and the cycle |
+
+An address is `$hex`, `0xhex` or decimal, or a register (`pc`, `sp`, `a0`-`a7`, `d0`-`d7`, `usp`,
+`isp`, `vbr`), with `+` or `-` an offset: `sp`, `a0+4`, `pc-$10`.
+
+**When the CPU stops.** A breakpoint stops it. Every call that waits for the guest then fails, at
+once, with a report (`Halted` in `mcp/src/driver.rs`, `stop_report` in `mcp/src/debug.rs`): why and
+at which cycle, the PC, where the instruction was, the next instructions, 32 bytes of stack and the
+registers. `registers`, `memory` and `disassemble` still work, and so does `state` (the windows as
+they were); `save_state` too. `cpu resume` lets it go; it doesn't run by itself, so a `run` or a
+`wait_idle` after it. Nothing stops the CPU unless asked: with no breakpoint, the debugger changes
+nothing.
+
+**Stopping on a crash.** `breakpoint` `crash` sets the exception-vector breakpoints of the
+program-going-wrong exceptions: bus error, address error, illegal instruction, divide by zero, CHK,
+TRAPV and privilege violation, but not the A-line and F-line traps, which are how a program calls
+the system. When the CPU takes one it stops, and the report says where the exception was taken,
+from the frame it pushed (SR, the PC of the faulting instruction, the vector's offset), with the
+instruction. For LoopTest's Test/Illegal Instruction: "exception Illegal Instruction (vector $10)",
+"the exception was taken at $00746C3E (SR=$2004)", `$00746C3E  4AFC  ILLEGAL`: its own `illegal`
+instruction in its own code. **Set it after the Mac has booted:** the ROM probes the NuBus slots
+with bus errors, and a `crash` breakpoint at power on stopped again and again at
+`$40805E84  MOVE.b (A1),D0`, with A1 `$FEFFFFFF`, `$FDFFFFFF`, `$F8FFFFFF`…, the first at cycle 48.6M.
+Breakpoints by `exception` name or vector offset (`trace`, `line_a`, `line_f`, `format_error` too)
+are there for the rest.
+
+**A trap breakpoint** (`trap` `NewWindow`, or `$A913`) stops at the A-line dispatcher, with the
+frame on the stack: the report says the trap was called at, say, `$00746730` and shows the trap's
+word there, `A91A  LINEA ; _SetWTitle`, and the instructions after it: the caller, which is what
+matters. **A memory breakpoint** (`read`, `write`, `access`) stops after the instruction that
+touched the address: `write $16A` (the tick count) stopped in the ROM's timer code. **`exec`**
+stops with the PC at the address, before it runs.
+
+**`step_out`** runs until the stack pointer is above where it was, so in a trap's dispatcher it
+stops at the routine's entry, not at the end of the routine; `step_over` runs to after a call. If
+they find nothing within `budget` cycles the CPU is still running, and `cpu halt` stops it.
+
+**Trap history** keeps the A-line traps in a ring of 10,000 calls. Names come from the trap table
+(`snow_core::util::mac::traps`), with flags handled: the word as the table has it first (it lists
+`NewPtrClear` and `NewPtrSys` as routines of their own), then without bit 10 for a Toolbox trap, or
+bits 8 to 10 for an OS trap.
+
+What had to change in the core, and what was found:
+- **The core says which breakpoint it hit.** It had a latch and no reason. `CpuM68k` keeps
+  `last_breakpoint`, set where the latch is (nine places), and `Emulator::take_last_breakpoint`
+  hands it over once, so a stop is never reported with an older stop's cause. `Emulator` also got
+  `registers`, `is_running`, `breakpoints`, `read_memory` and `systrap_history`, read directly, as
+  the driver owns the emulator.
+- **The trap and vector tables moved to the core** (`core/src/util/mac/traps.rs`), and the
+  frontend re-exports them, so there is one. The frontend's own lookup of a name masks the other
+  way round (it clears bits 8 to 10 of a trap with bit 11 set, which is a Toolbox trap, whose
+  number is in them); I left it alone and wrote the lookup correctly, with tests, in the core.
+- **The driver's loops had to know the CPU can stop.** They wait for cycles to pass, and a stopped
+  CPU never passes them. `tick` is an error once the CPU has stopped; `pump` takes commands and
+  doesn't let time pass, which immediate reads and `save_state` use, so they work while it is
+  stopped.
+
+Checked live, with LoopTest, over the MCP protocol:
+- `crash` set, then Test/Illegal Instruction: the next call that waited for the guest failed with the
+  report above, `registers` and `disassemble` and `memory sp` worked (the stack's first bytes
+  were the frame, `20 04 | 00 74 6C 3E | 00 10`), and after `clear_all` and `cpu resume` the system
+  ended the program as before;
+- `trap_history`: started, one click, read back by name (`FrontWindow`, `InvalRect`, with the PC
+  and cycle of each), and filtered with `name`;
+- `trap` `SetWTitle`: a click stopped at the call, the report named the caller in LoopTest;
+  `step` moved the PC by one instruction; `step_out` stopped on its own breakpoint; a bad trap name
+  is refused;
+- `write $16A`: stopped in the ROM's timer code; `memory $16A` showed the counter; `step` ran on;
+  `clear_all` and `resume` left the program working;
+- at power on, `crash` stopped over and over in the ROM's slot probe, as above;
+- 86 tests in the MCP crate, 16 of them for `debug.rs`, and 6 for the trap names in the core. The
+  core's 126 `singlestep` failures are the missing CPU test data, as before.
+
+A stall of 187 s on one click, right after switching trap recording on, happened once and didn't
+come back in three tries; recording costs nothing measurable (20M cycles in 0.46 s with it on and
+off). The cause is not known.
+
+Not done: writing memory or registers, a condition on a breakpoint (a register value, a count), an
+instruction trace (the core has `SetInstructionHistory`), symbols for a program's code, breakpoints
+that survive `load_state` (a restored Mac has the ones in its state; not checked), other CPUs'
+exception frames than the 68040's (the frame is read as SR, PC, and a word: the 68000's group 0
+frames have more before them), and a system error that shows a bomb.
+
 ## Saving and restoring the Mac
 
 `save_state` writes the whole Mac, its memory, CPU and devices, and the contents of its boot disk,
@@ -574,8 +671,9 @@ so it quit or crashed", and "Bus Error" and "Address Error" gave the same, with 
 it is hung, or busy without asking". The "still asking" case is from the `Launcher` sample before
 its update events were fixed; it isn't covered live, only by the unit tests.
 
-This is said only when a wait times out. The loop doesn't stop on its own when the guest crashes:
-`run` goes on, and a crash between two calls is found at the next `wait_idle` or `state`.
+This is said only when a wait times out. To stop at the moment a program crashes, with the faulting
+instruction, set `breakpoint` `crash` ([The debugger](#the-debugger)): without it, `run` goes on,
+and a crash between two calls is found at the next `wait_idle` or `state`.
 
 ## Getting results out
 
@@ -687,13 +785,17 @@ rest is coverage that can grow as programs need it.
   20M after boot).
 
 **Failures and results**
-- A crash is recognised only when a wait times out ([Why a wait times out](#why-a-wait-times-out)),
-  and only the illegal instruction, the bus error and the address error have been tried. The loop
-  doesn't stop when the guest crashes, a hang can't be told from work done without asking, and a
-  system error that shows a bomb isn't recognised.
+- A crash is recognised when a wait times out ([Why a wait times out](#why-a-wait-times-out)), and,
+  with `breakpoint` `crash` set, at once, with the faulting instruction ([The debugger](#the-debugger)).
+  Only the illegal instruction, the bus error and the address error have been tried. A hang still
+  can't be told from work done without asking (the debugger can say where the CPU is), and a system
+  error that shows a bomb isn't recognised.
 - No exit status or program output, except in a file the program writes and flushes
   ([Getting results out](#getting-results-out)). A file it doesn't flush may not be on the disk.
-- No debugger: registers, memory, breakpoints, trap history.
+- The debugger reads and stops; it can't change anything. Writing memory and registers
+  (`EmulatorCommand::InspectWrite` and `WriteRegister` exist in the core), conditions on a
+  breakpoint, a trace of instructions, and names for the code of a program (a Retro68 build has
+  them) aren't there. See [The debugger](#the-debugger).
 
 **Deploy and launch**
 - Only one program of our own has been deployed, [LoopTest](#looptest-a-program-of-our-own). One
@@ -741,9 +843,9 @@ In rough order:
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **More tools for the control surface.** The debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
-   (a bomb alert, or a bus error), instead of the diagnosis at a timeout. `snow-drive` could become a thin command-line client of the
-   crate's `Driver`.
+3. **More tools for the control surface.** Writing memory and registers, an instruction trace, and
+   symbols from a program's build for the debugger. `snow-drive` could become a thin command-line
+   client of the crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): output and exit status.

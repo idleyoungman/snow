@@ -413,7 +413,7 @@ where
                 val,
                 self.regs.pc,
             );
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::Bus(kind, addr));
         }
     }
 

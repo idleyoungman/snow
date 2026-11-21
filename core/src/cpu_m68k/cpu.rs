@@ -527,6 +527,10 @@ where
     #[serde(skip)]
     pub(in crate::cpu_m68k) breakpoint_hit: LatchingEvent,
 
+    /// The breakpoint that was hit last, which the latch doesn't say
+    #[serde(skip)]
+    last_breakpoint: Option<Breakpoint>,
+
     /// Next address to jump to for step over
     step_over_addr: Option<Address>,
 
@@ -704,6 +708,7 @@ where
             trace_mask: false,
             breakpoints: Breakpoints::default(),
             breakpoint_hit: LatchingEvent::default(),
+            last_breakpoint: None,
             step_over_addr: None,
             history: VecDeque::with_capacity(Self::HISTORY_SIZE),
             history_current: HistoryEntryInstruction::default(),
@@ -779,6 +784,18 @@ where
     /// Tests if a breakpoint was hit
     pub fn get_clr_breakpoint_hit(&mut self) -> bool {
         self.breakpoint_hit.get_clear()
+    }
+
+    /// Notes that `breakpoint` was hit
+    pub(in crate::cpu_m68k) fn hit_breakpoint(&mut self, breakpoint: Breakpoint) {
+        self.last_breakpoint = Some(breakpoint);
+        self.breakpoint_hit.set();
+    }
+
+    /// The breakpoint that was hit last, which the CPU stopped at when it has:
+    /// it is taken, so that it is never reported twice
+    pub const fn take_last_breakpoint(&mut self) -> Option<Breakpoint> {
+        self.last_breakpoint.take()
     }
 
     /// Reads the active breakpoints
@@ -1329,13 +1346,13 @@ where
             .contains(&Breakpoint::Execution(self.regs.pc))
         {
             info!("Breakpoint hit (execution): ${:08X}", self.regs.pc);
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::Execution(self.regs.pc));
         }
         if self
             .breakpoints
             .contains(&Breakpoint::StepOver(self.regs.pc))
         {
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::StepOver(self.regs.pc));
             self.clear_breakpoint(Breakpoint::StepOver(self.regs.pc));
         }
     }
@@ -1360,7 +1377,7 @@ where
             }
         });
         if bp_hit {
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::StepOut(sp));
         }
     }
 
@@ -1496,7 +1513,7 @@ where
                 "Breakpoint hit (interrupt level): {}, PC: ${:08X}",
                 level, self.regs.pc
             );
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::InterruptLevel(level));
         }
 
         self.raise_irq(
@@ -1574,7 +1591,7 @@ where
                 "Breakpoint hit (exception vector): {:08X}, PC: ${:08X}",
                 vector, self.regs.pc
             );
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::ExceptionVector(vector));
         }
 
         // Jump to vector
@@ -1971,7 +1988,7 @@ where
                 "Breakpoint hit (exception vector): {:08X}, PC: ${:08X}",
                 vector, self.regs.pc
             );
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::ExceptionVector(vector));
         }
 
         let vector_base = if CPU_TYPE >= M68010 { self.regs.vbr } else { 0 };
@@ -2217,7 +2234,7 @@ where
                         "Breakpoint hit (LINEA): ${:04X}, PC: ${:08X}",
                         instr.data, self.regs.pc
                     );
-                    self.breakpoint_hit.set();
+                    self.hit_breakpoint(Breakpoint::LineA(instr.data));
                 }
 
                 if self.trap_watch.contains(&Self::trap_watch_key(instr.data)) {
@@ -2305,7 +2322,7 @@ where
                 "Breakpoint hit (LINEF): ${:04X}, PC: ${:08X}",
                 instr.data, self.regs.pc
             );
-            self.breakpoint_hit.set();
+            self.hit_breakpoint(Breakpoint::LineF(instr.data));
         }
 
         advance_cycles!(self, m68020: 1, others: 4)?;

@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
+use snow_core::cpu_m68k::cpu::SystrapHistoryEntry;
+use snow_core::cpu_m68k::regs::RegisterFile;
 use snow_core::emulator::Emulator;
 use snow_core::emulator::comm::{
-    EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver, EmulatorSpeed,
-    EventWaits, GuestRead,
+    Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver,
+    EmulatorSpeed, EventWaits, GuestRead,
 };
 use snow_core::emulator::save::load_state_header;
 use snow_core::keymap::{KeyEvent, Keymap};
@@ -76,6 +78,37 @@ impl fmt::Display for Timeout {
 
 impl std::error::Error for Timeout {}
 
+/// The CPU has stopped, at a breakpoint or on request, so nothing that waits
+/// for the guest to do something can finish. What it is stopped at is in the
+/// debugger's tools; `resume` lets it go on.
+#[derive(Debug, Clone)]
+pub struct Halted {
+    pub cycles: u64,
+    /// The breakpoint, or none for a stop on request
+    pub cause: Option<Breakpoint>,
+}
+
+impl fmt::Display for Halted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the CPU is stopped at cycle {}", self.cycles)?;
+        if let Some(cause) = &self.cause {
+            write!(f, ": {}", crate::debug::describe_breakpoint(cause))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Halted {}
+
+/// How far to run a stopped CPU
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepTo {
+    /// To the instruction after a call
+    Over,
+    /// To the return from the routine it is in
+    Out,
+}
+
 /// What to boot
 pub struct BootConfig {
     pub rom: PathBuf,
@@ -125,6 +158,9 @@ pub struct Driver {
     /// The disk the Mac booted from
     disk: Option<PathBuf>,
     pub model: String,
+    /// Why the CPU stopped, if it has: it is not running then, and time
+    /// doesn't pass until [`Driver::resume`]
+    halted: Option<Halted>,
     /// The folder a restored state's disk is in, which is removed when the
     /// driver is: after the emulator, which has the disk open
     restored: Option<Scratch>,
@@ -190,6 +226,7 @@ impl Driver {
             last_input: 0,
             disk,
             model,
+            halted: None,
             restored,
         })
     }
@@ -208,7 +245,8 @@ impl Driver {
         let screenshot = self.screenshot().ok();
         self.cmd
             .send(EmulatorCommand::SaveState(path.to_owned(), screenshot))?;
-        self.tick()?;
+        // A state can be saved while the CPU is stopped
+        self.pump()?;
         // The emulator tells a failure to its log, not to us
         std::fs::metadata(path)
             .map(|m| m.len())
@@ -264,7 +302,10 @@ impl Driver {
         self.emu.get_cycles()
     }
 
-    fn tick(&mut self) -> Result<()> {
+    /// Lets the emulator take its commands, and a step, and takes what it
+    /// says. It also does this when the CPU is stopped: commands are taken
+    /// then, and time doesn't pass.
+    fn pump(&mut self) -> Result<()> {
         self.emu.tick(1, ())?;
         if let Some(frame) = self.frames.lock().unwrap().take() {
             self.last_frame = Some(Frame {
@@ -283,6 +324,25 @@ impl Driver {
                 }
                 _ => (),
             }
+        }
+        Ok(())
+    }
+
+    /// Lets time pass, a step. It is an error once the CPU has stopped, at a
+    /// breakpoint, so that whatever waits for the guest doesn't wait for one
+    /// that isn't running: [`Halted`] says why.
+    fn tick(&mut self) -> Result<()> {
+        if let Some(halted) = &self.halted {
+            return Err(halted.clone().into());
+        }
+        self.pump()?;
+        if !self.emu.is_running() {
+            let halted = Halted {
+                cycles: self.emu.get_cycles(),
+                cause: self.emu.take_last_breakpoint(),
+            };
+            self.halted = Some(halted.clone());
+            return Err(halted.into());
         }
         Ok(())
     }
@@ -333,13 +393,19 @@ impl Driver {
                 },
             })?;
             let answer = loop {
-                self.tick()?;
+                // An immediate read is answered when the emulator takes the
+                // command, which it does while the CPU is stopped too
+                if application.is_none() && self.halted.is_some() {
+                    self.pump()?;
+                } else {
+                    self.tick()?;
+                }
                 if let Some(answer) = take(&mut self.answers).take() {
                     break answer;
                 }
                 if self.cycles() - start > budget {
                     self.cmd.send(EmulatorCommand::CancelPendingReads)?;
-                    self.tick()?;
+                    self.pump()?;
                     *take(&mut self.answers) = None;
                     return Err(Timeout(format!(
                         "{} asked for no event in {budget} cycles",
@@ -451,6 +517,142 @@ impl Driver {
             }
             self.run(poll)?;
         }
+    }
+
+    // ---- Debugging
+
+    /// Why the CPU is stopped, if it is
+    pub const fn halted(&self) -> Option<&Halted> {
+        self.halted.as_ref()
+    }
+
+    /// The CPU's registers
+    pub fn registers(&self) -> RegisterFile {
+        self.emu.registers()
+    }
+
+    /// `len` bytes of memory from the logical address `addr`, as the CPU sees
+    /// them, with None for what can't be read. Reading changes nothing.
+    pub fn read_memory(&mut self, addr: u32, len: usize) -> Vec<Option<u8>> {
+        self.emu.read_memory(addr, len)
+    }
+
+    pub fn breakpoints(&self) -> Vec<Breakpoint> {
+        self.emu.breakpoints()
+    }
+
+    /// Stops the CPU on request
+    pub fn halt(&mut self) -> Result<()> {
+        if self.halted.is_some() {
+            return Ok(());
+        }
+        self.cmd.send(EmulatorCommand::Stop)?;
+        self.pump()?;
+        self.halted = Some(Halted {
+            cycles: self.cycles(),
+            cause: None,
+        });
+        Ok(())
+    }
+
+    /// Lets a stopped CPU go on. Returns whether it was stopped.
+    pub fn resume(&mut self) -> Result<bool> {
+        if self.halted.take().is_none() {
+            return Ok(false);
+        }
+        self.cmd.send(EmulatorCommand::Run)?;
+        self.pump()?;
+        Ok(true)
+    }
+
+    fn require_halted(&self) -> Result<()> {
+        if self.halted.is_none() {
+            bail!("the CPU isn't stopped: stop it first, with cpu halt");
+        }
+        Ok(())
+    }
+
+    /// Runs the one instruction a stopped CPU is at
+    pub fn step(&mut self) -> Result<()> {
+        self.require_halted()?;
+        self.cmd.send(EmulatorCommand::Step)?;
+        self.pump()?;
+        // It is stopped by the step now, not by what stopped it before: but
+        // the step can have hit a breakpoint itself
+        self.halted = Some(Halted {
+            cycles: self.cycles(),
+            cause: self.emu.take_last_breakpoint(),
+        });
+        Ok(())
+    }
+
+    /// Runs a stopped CPU to the instruction after a call (`step_over`) or to
+    /// the return from the routine it is in (`step_out`): `command` says
+    /// which. Returns whether it stopped there within `budget` cycles; if not,
+    /// it is still running.
+    pub fn step_to(&mut self, command: StepTo, budget: u64) -> Result<bool> {
+        self.require_halted()?;
+        self.halted = None;
+        self.cmd.send(match command {
+            StepTo::Over => EmulatorCommand::StepOver,
+            StepTo::Out => EmulatorCommand::StepOut,
+        })?;
+        self.pump()?;
+        // Stopped already: over an instruction that isn't a call it stays
+        // stopped, and the breakpoint the command sets can be hit in the same
+        // step
+        if !self.emu.is_running() {
+            self.halted = Some(Halted {
+                cycles: self.cycles(),
+                cause: self.emu.take_last_breakpoint(),
+            });
+            return Ok(true);
+        }
+        let start = self.cycles();
+        loop {
+            match self.tick() {
+                Err(e) if e.downcast_ref::<Halted>().is_some() => return Ok(true),
+                Err(e) => return Err(e),
+                Ok(()) if self.cycles() - start >= budget => return Ok(false),
+                Ok(()) => (),
+            }
+        }
+    }
+
+    /// Sets a breakpoint, if it isn't set: the emulator's command toggles.
+    /// Returns whether it was set now.
+    pub fn set_breakpoint(&mut self, breakpoint: Breakpoint) -> Result<bool> {
+        if self.emu.breakpoints().contains(&breakpoint) {
+            return Ok(false);
+        }
+        self.cmd
+            .send(EmulatorCommand::ToggleBreakpoint(breakpoint))?;
+        self.pump()?;
+        Ok(true)
+    }
+
+    /// Clears a breakpoint, if it is set. Returns whether it was cleared now.
+    pub fn clear_breakpoint(&mut self, breakpoint: Breakpoint) -> Result<bool> {
+        if !self.emu.breakpoints().contains(&breakpoint) {
+            return Ok(false);
+        }
+        self.cmd
+            .send(EmulatorCommand::ToggleBreakpoint(breakpoint))?;
+        self.pump()?;
+        Ok(true)
+    }
+
+    /// Starts or stops keeping the A-line traps the guest calls: starting
+    /// begins a new history
+    pub fn set_trap_history(&mut self, on: bool) -> Result<()> {
+        self.cmd.send(EmulatorCommand::SetSystrapHistory(on))?;
+        self.pump()
+    }
+
+    /// The traps called since the history was started, oldest first, or none
+    /// if it isn't kept
+    pub fn trap_history(&mut self) -> Option<Vec<SystrapHistoryEntry>> {
+        self.emu.systrap_history()
     }
 
     // ---- Starting a program without a reboot
