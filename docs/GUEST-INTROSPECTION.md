@@ -229,6 +229,9 @@ That builds the 68K, PowerPC and Carbon toolchains with the open-source Multiver
 which is enough to build and deploy a program. It takes a while, and puts the samples (for
 example `build-target/Samples/Dialog/Dialog.bin`) in the build folder.
 
+The 68K compiler is GCC 16.1.0 (`m68k-apple-macos-gcc` and `-g++`), and C++ defaults to C++20
+(`__cplusplus` is `202002L`). Programs are written in C, C++ or assembly, plus Rez for resources.
+
 **Apple's Universal Interfaces (optional).** They are more complete than the Multiversal ones, and
 come with Apple's MPW 3.5 Golden Master disk image, `MPW-GM.img.bin`, which isn't redistributable.
 The toolchain's own `ConvertDiskImage` and `hcopy` unpack it, so this comes after the first
