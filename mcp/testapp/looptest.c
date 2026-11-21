@@ -1,0 +1,288 @@
+/*
+ * LoopTest: a small classic Mac application for trying the Snow MCP server's
+ * development loop on something we built ourselves. It uses the Toolbox the
+ * way an ordinary application does, so that everything it shows is in a
+ * structure that `state` reads:
+ *
+ *  - a window whose title is the state: "Count: 3", or "Count: 3 - Name"
+ *  - in it, a push button "Increment" and a check box "Double step"
+ *  - Apple menu (About, desk accessories), File (Reset Counter, Settings...,
+ *    Quit), Edit
+ *  - Settings...: a modal dialog with an edit field "Name" and a check box
+ *    "Shout" (the name is shown in capitals); OK keeps the changes
+ *  - About: an alert
+ *
+ * It handles update events, and asks for events with WaitNextEvent, so it
+ * reads as idle when it waits for input. Closing the window quits.
+ */
+
+#include <Quickdraw.h>
+#include <Fonts.h>
+#include <Events.h>
+#include <Windows.h>
+#include <Menus.h>
+#include <TextEdit.h>
+#include <Dialogs.h>
+#include <Controls.h>
+#include <ControlDefinitions.h>
+#include <Devices.h>
+#include <NumberFormatting.h>
+#include <ToolUtils.h>
+
+enum {
+    kAppleMenu = 128,
+    kFileMenu = 129,
+    kEditMenu = 130,
+
+    kAboutAlert = 129,
+    kSettingsDialog = 130,
+
+    /* Settings items, as in the DITL */
+    kOK = 1,
+    kCancel = 2,
+    kNameField = 4,
+    kShoutBox = 5
+};
+
+static WindowPtr gWindow;
+static ControlHandle gIncrement;
+static ControlHandle gDouble;
+static long gCount;
+static Str255 gName;
+static Boolean gShout;
+static Boolean gDone;
+
+/* Appends `src` to the Pascal string `dst`, as far as it fits */
+static void AppendP(Str255 dst, ConstStr255Param src)
+{
+    short n = src[0];
+    if (dst[0] + n > 255)
+        n = 255 - dst[0];
+    for (short i = 1; i <= n; i++)
+        dst[dst[0] + i] = src[i];
+    dst[0] += n;
+}
+
+/* The window's title is the state: the count, and the name if there is one */
+static void ShowState(void)
+{
+    Str255 title, number;
+
+    title[0] = 0;
+    AppendP(title, "\pCount: ");
+    NumToString(gCount, number);
+    AppendP(title, number);
+    if (gName[0] > 0) {
+        Str255 name;
+        AppendP(title, "\p - ");
+        BlockMoveData(gName, name, gName[0] + 1);
+        if (gShout)
+            for (short i = 1; i <= name[0]; i++)
+                if (name[i] >= 'a' && name[i] <= 'z')
+                    name[i] -= 'a' - 'A';
+        AppendP(title, name);
+    }
+    SetWTitle(gWindow, title);
+
+    /* The count is also drawn in the window */
+    SetPort(gWindow);
+    Rect area = gWindow->portRect;
+    area.top = 100;
+    InvalRect(&area);
+}
+
+static void DrawContents(WindowPtr w)
+{
+    Str255 number;
+
+    SetPort(w);
+    BeginUpdate(w);
+    EraseRect(&w->portRect);
+    DrawControls(w);
+    NumToString(gCount, number);
+    TextSize(24);
+    MoveTo(20, 130);
+    DrawString(number);
+    TextSize(12);
+    EndUpdate(w);
+}
+
+static void Reset(void)
+{
+    gCount = 0;
+    ShowState();
+}
+
+static void DoSettings(void)
+{
+    DialogPtr dialog = GetNewDialog(kSettingsDialog, NULL, (WindowPtr)-1);
+    DialogItemType type;
+    Handle field, box;
+    Rect bounds;
+    short item;
+
+    GetDialogItem(dialog, kNameField, &type, &field, &bounds);
+    SetDialogItemText(field, gName);
+    SelectDialogItemText(dialog, kNameField, 0, 32767);
+    GetDialogItem(dialog, kShoutBox, &type, &box, &bounds);
+    SetControlValue((ControlHandle)box, gShout);
+
+    do {
+        ModalDialog(NULL, &item);
+        if (item == kShoutBox)
+            SetControlValue((ControlHandle)box, !GetControlValue((ControlHandle)box));
+    } while (item != kOK && item != kCancel);
+
+    if (item == kOK) {
+        GetDialogItemText(field, gName);
+        gShout = GetControlValue((ControlHandle)box) != 0;
+    }
+    DisposeDialog(dialog);
+    ShowState();
+}
+
+static void DoMenu(long choice)
+{
+    short menu = HiWord(choice);
+    short item = LoWord(choice);
+
+    switch (menu) {
+    case kAppleMenu:
+        if (item == 1) {
+            Alert(kAboutAlert, NULL);
+        } else {
+            Str255 name;
+            GetMenuItemText(GetMenuHandle(kAppleMenu), item, name);
+            OpenDeskAcc(name);
+        }
+        break;
+    case kFileMenu:
+        if (item == 1)
+            Reset();
+        else if (item == 2)
+            DoSettings();
+        else if (item == 4)
+            gDone = true;
+        break;
+    case kEditMenu:
+        SystemEdit(item - 1);
+        break;
+    }
+    HiliteMenu(0);
+}
+
+static void DoContent(WindowPtr w, EventRecord *e)
+{
+    Point where = e->where;
+    ControlHandle control;
+    short part;
+
+    SetPort(w);
+    GlobalToLocal(&where);
+    part = FindControl(where, w, &control);
+    if (part == 0)
+        return;
+    if (TrackControl(control, where, NULL) == 0)
+        return;
+    if (control == gIncrement) {
+        gCount += GetControlValue(gDouble) ? 2 : 1;
+        ShowState();
+    } else if (control == gDouble) {
+        SetControlValue(control, !GetControlValue(control));
+    }
+}
+
+static void DoMouseDown(EventRecord *e)
+{
+    WindowPtr w;
+
+    switch (FindWindow(e->where, &w)) {
+    case inMenuBar:
+        DoMenu(MenuSelect(e->where));
+        break;
+    case inSysWindow:
+        SystemClick(e, w);
+        break;
+    case inDrag:
+        DragWindow(w, e->where, &qd.screenBits.bounds);
+        break;
+    case inGoAway:
+        if (TrackGoAway(w, e->where))
+            gDone = true;
+        break;
+    case inContent:
+        if (w != FrontWindow())
+            SelectWindow(w);
+        else
+            DoContent(w, e);
+        break;
+    }
+}
+
+static void MakeMenus(void)
+{
+    MenuHandle apple = NewMenu(kAppleMenu, "\p\024");
+    MenuHandle file = NewMenu(kFileMenu, "\pFile");
+    MenuHandle edit = NewMenu(kEditMenu, "\pEdit");
+
+    AppendMenu(apple, "\pAbout LoopTest...;(-");
+    AppendResMenu(apple, 'DRVR');
+    AppendMenu(file, "\pReset Counter/R;Settings.../,;(-;Quit/Q");
+    AppendMenu(edit, "\pUndo/Z;(-;Cut/X;Copy/C;Paste/V;Clear");
+    InsertMenu(apple, 0);
+    InsertMenu(file, 0);
+    InsertMenu(edit, 0);
+    DrawMenuBar();
+}
+
+static void MakeWindow(void)
+{
+    Rect bounds, button, check;
+
+    SetRect(&bounds, 40, 60, 360, 220);
+    gWindow = NewWindow(NULL, &bounds, "\pCount: 0", true, documentProc,
+                        (WindowPtr)-1, true, 0);
+    SetPort(gWindow);
+    SetRect(&button, 20, 20, 140, 42);
+    gIncrement = NewControl(gWindow, &button, "\pIncrement", true, 0, 0, 1,
+                            pushButProc, 0);
+    SetRect(&check, 20, 56, 200, 74);
+    gDouble = NewControl(gWindow, &check, "\pDouble step", true, 0, 0, 1,
+                         checkBoxProc, 0);
+}
+
+int main(void)
+{
+    EventRecord e;
+
+    InitGraf(&qd.thePort);
+    InitFonts();
+    InitWindows();
+    InitMenus();
+    TEInit();
+    InitDialogs(NULL);
+    InitCursor();
+    FlushEvents(everyEvent, 0);
+
+    MakeMenus();
+    MakeWindow();
+
+    while (!gDone) {
+        if (!WaitNextEvent(everyEvent, &e, 30, NULL))
+            continue;
+        switch (e.what) {
+        case mouseDown:
+            DoMouseDown(&e);
+            break;
+        case keyDown:
+        case autoKey:
+            if (e.modifiers & cmdKey)
+                DoMenu(MenuKey(e.message & charCodeMask));
+            break;
+        case updateEvt:
+            DrawContents((WindowPtr)e.message);
+            break;
+        }
+    }
+    return 0;
+}

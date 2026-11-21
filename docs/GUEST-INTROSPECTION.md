@@ -234,9 +234,9 @@ Checked live:
   returns, is not a window, and leaves no process for `state` or `wait_idle` to name. Not tried:
   `boot` of the run's disk and `screenshot`s in short `run` steps to catch the icon.
 
-**Not checked:** an application built from our own source, as only Retro68's samples have been
-deployed; "Quit" in the sample; and the Startup Items launch of an application that wants a
-document. `cargo test` works in folders under `snow-mcp-tests` in the temporary directory, and
+**Not checked:** "Quit" in the `Dialog` sample; and the Startup Items launch of an application that
+wants a document. A program built from our own source, [LoopTest](#looptest-a-program-of-our-own),
+has been deployed since. `cargo test` works in folders under `snow-mcp-tests` in the temporary directory, and
 each test removes its own folder when it ends.
 
 Not done, in rough order of what a development loop would want next:
@@ -320,6 +320,58 @@ It is committed on a local branch of the Retro68 clone here, not upstream. Witho
 build fails, and restoring `strings.h` from `bsdstrings.h` by hand doesn't help, as the same run
 deletes it again.
 
+## LoopTest, a program of our own
+
+`mcp/testapp/` is a small application written to try the loop on something we built, not a Retro68
+sample. It uses the Toolbox as an ordinary application does, so what it shows is in structures
+that `state` reads:
+
+- a window whose title is the state, "Count: 3" or "Count: 3 - Name", with a push button
+  "Increment" and a check box "Double step" (which makes an increment worth 2);
+- the Apple menu (About, desk accessories), File (Reset Counter Cmd-R, Settings... Cmd-comma,
+  Quit Cmd-Q) and Edit;
+- Settings...: a modal dialog with an edit field "Name" and a check box "Shout" (the name is shown
+  in capitals); OK keeps the changes, Cancel doesn't;
+- About: an alert.
+
+It asks for events with `WaitNextEvent` and handles update events, so it reads as idle when it
+waits for input. Closing the window quits too.
+
+Build it with Retro68's CMake toolchain file, in a folder of your choice:
+
+```sh
+cmake -S mcp/testapp -B <build folder> \
+  -DCMAKE_TOOLCHAIN_FILE=…/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
+make -C <build folder>
+```
+
+That makes `LoopTest.bin` (58 KB), which `deploy` takes. It built with no warnings, the first time
+except for one include: the push button and check box constants are in `ControlDefinitions.h`,
+which `Controls.h` doesn't include.
+
+Checked live, driving it with the MCP tools only:
+- `deploy` went idle after about 480M cycles (18 requests), and `state` read the whole menu bar and
+  the window with both controls;
+- `click_item` on "Increment" gave "Count: 1"; on "Double step" set its `value` to 1 and the next
+  increment gave "Count: 3";
+- File/"Settings..." with `choose_menu`, then `wait_idle` and `state`, read the modal dialog's items:
+  OK as the default item, "Name:" disabled, the edit field `editing`, the check box. `wait_idle`
+  works inside `ModalDialog`;
+- `type_text` "snow" showed in the edit item's text, `click_item` "Shout" set its value, and OK
+  changed the window's title to "Count: 3 - SNOW";
+- Apple/"About LoopTest..." read the alert's items, and OK closed it;
+- Cmd-Q with `key` ended it: `wait_idle` then named the Finder.
+
+What it showed about the loop:
+- A control in an ordinary window has no kind: `state` says "Increment" and "Double step" but not
+  that one is a push button and the other a check box. Dialog items do have a `kind`.
+- A `value` of 0 is left out, so a missing `value` means 0.
+- What the program draws, here the large count, is only in a `screenshot`. LoopTest keeps its
+  state in the title for that reason.
+
+Not tried: dragging the window, Cmd-R and Cmd-comma, the Edit menu, the close box, desk
+accessories, and a crash or hang.
+
 ## Test setup
 
 The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 MB, System 7.5). Its
@@ -393,8 +445,8 @@ rest is coverage that can grow as programs need it.
 - No debugger: registers, memory, breakpoints, trap history.
 
 **Deploy and launch**
-- No program of our own has been deployed, only Retro68's samples. One that needs a document, a
-  `SIZE` resource or a larger partition may behave differently.
+- Only one program of our own has been deployed, [LoopTest](#looptest-a-program-of-our-own). One
+  that needs a document or a larger partition may behave differently.
 - Each deploy is a full boot (8 to 10 seconds). The no-reboot route, a floppy image inserted into
   the running Mac, isn't built.
 - Only the Quadra 700 with System 7.5 has been used. System 6 has no Startup Items folder and
@@ -438,11 +490,10 @@ In rough order:
    debugger: registers, memory, breakpoints, trap history; also a stop when the guest crashes
    (a bomb alert, or a bus error). `snow-drive` could become a thin command-line client of the
    crate's `Driver`.
-4. **Deploy an application of our own.** The toolchain is built
-   ([Building Retro68](#building-retro68)) and Retro68's `Dialog` sample deploys and is driven by
-   the tools. Next is a program written for this, one that shows a window and a dialog, to find what
-   a real one needs that the sample doesn't. Then the items under
-   [The deploy loop](#the-deploy-loop): results out, output and exit status, no reboot.
+4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
+   Next are ones that need what it doesn't: a document, a list, a TextEdit field, a crash. Then
+   the items under [The deploy loop](#the-deploy-loop): results out, output and exit status, no
+   reboot.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, TextEdit fields outside dialogs, and the type of a control in an ordinary
    window. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
