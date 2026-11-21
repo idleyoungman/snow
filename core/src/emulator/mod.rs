@@ -5,7 +5,7 @@ mod devices;
 pub mod save;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(feature = "savestates")]
 use std::fs::File;
 #[cfg(feature = "savestates")]
@@ -477,6 +477,9 @@ pub struct Emulator {
     iie_in_front: bool,
     /// The guest's requests for events, while they are tracked
     event_waits: Option<EventWaits>,
+    /// What each application had to handle at its last request for an event
+    /// (by name; None for a request with none), while they are tracked
+    event_states: HashMap<Option<String>, crate::util::mac::EventState>,
     /// Reads waiting for an application's next request for an event
     pending_reads: Vec<(String, GuestRead)>,
     model: MacModel,
@@ -648,6 +651,7 @@ impl Emulator {
             last_update: Instant::now(),
             iie_in_front: false,
             event_waits: None,
+            event_states: HashMap::new(),
             pending_reads: vec![],
             model,
             record_input: None,
@@ -770,6 +774,7 @@ impl Emulator {
             last_update: Instant::now(),
             iie_in_front: false,
             event_waits: None,
+            event_states: HashMap::new(),
             pending_reads: vec![],
             model,
             record_input: None,
@@ -1266,9 +1271,15 @@ impl Emulator {
         let state = crate::util::mac::read_event_state(|addr| config.cpu_inspect_read(addr, false));
         let now = config.cpu_cycles();
         log::debug!("Event request ${trap:04X} by {application:?} at cycle {now}: {state:?}");
-        // What can't be read counts as something to handle
-        let idle = state.as_ref().is_some_and(|s| s.is_idle());
+        // What can't be read counts as something to handle. An update that is
+        // as it was at the application's last request is one it ignores.
+        let previous = self.event_states.get(&application);
+        let idle = state.as_ref().is_some_and(|s| s.is_idle_after(previous));
         waits.record(application.as_deref(), idle, now);
+        match state {
+            Some(state) => self.event_states.insert(application.clone(), state),
+            None => self.event_states.remove(&application),
+        };
 
         if let Some(application) = application {
             // Answer in the order asked
@@ -1710,6 +1721,7 @@ impl Tickable for Emulator {
                         let traps: &[Word] = if enable { &EVENT_WAIT_TRAPS } else { &[] };
                         self.config.cpu_set_trap_watch(traps);
                         self.event_waits = enable.then(EventWaits::default);
+                        self.event_states.clear();
                         self.pending_reads.clear();
                     }
                     EmulatorCommand::ReadEventWaits => {

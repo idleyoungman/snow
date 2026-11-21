@@ -209,11 +209,13 @@ Checked live:
   cycles". The error carried one window, "Retro68 Console" at `[5,45,635,475]`; its explanatory
   text ("Insert a disk or hit any key to abort.") is in the `screenshot` only. A further
   `wait_idle` for `Launcher` also failed after 500M cycles. Unlike `Raytracer`, its loop calls
-  `GetNextEvent(everyEvent, &e)` on every pass and so is seen asking, but it never reads as idle.
-  A guess, not checked: the loop ignores `updateEvt`, so the console window's update region is
-  never cleared and each request finds an update to handle. That would also explain the boot-time
-  alert under "What we've learned". `key` with `space` ended it (it quits on `keyDown`): the
-  Finder was then idle and in front;
+  `GetNextEvent(everyEvent, &e)` on every pass and so is seen asking, but it never read as idle.
+  The debug log of its requests showed why: every one, about 8000 cycles apart, found `queued: 0`
+  and one window with an update region. The loop ignores `updateEvt`, so the console window's
+  update region is never cleared. That is now handled, see "An update the application ignores"
+  under "What we've learned": `until-idle` for `Launcher` returns, and `windows:Launcher` reads
+  the window. `key` with `space` ended it (it quits on `keyDown`): the Finder was then idle and
+  in front;
 - `WDEFShell.bin` (the host application of the `WDEF` sample) deployed and went idle after about
   480M cycles (463 event requests). `state` read its whole menu bar: Apple ("About WDEF
   Shell..."), File ("New Document Window", "New Rounded Window", "New Custom Window (10-byte
@@ -239,10 +241,9 @@ each test removes its own folder when it ends.
 
 Not done, in rough order of what a development loop would want next:
 - **A deploy that doesn't wait for idle.** A program that polls `Button()` or the keyboard
-  directly, as the `Raytracer` sample does, never asks for an event, and one that ignores update
-  events, as `Launcher` seems to, never reads as idle. In both `deploy` reports a failure although
-  the program launched. An option to return the windows instead, or to run for a
-  fixed number of cycles, would cover it.
+  directly, as the `Raytracer` sample does, never asks for an event, so `deploy` reports a failure
+  although the program launched. An option to return the windows instead, or to run for a fixed
+  number of cycles, would cover it.
 - **Getting results out.** A program that writes a file (as the mac-tests testers do) leaves it
   in the run folder's disk image, which the guest caches until a shutdown or a flush. Reading it
   with `hcopy` after a clean shutdown is safe; reading while the guest runs isn't.
@@ -352,9 +353,18 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
   Finder kept making idle requests in the background, so a global `until-idle` returned before
   Calculator was up. Idle is now kept per application, and reads can be made at an
   application's own event request. Plain reads still see whichever process is current.
-- **An alert drawn before the Finder never reads as idle.** The "not shut down properly" alert never
-  produced an idle request. Not yet investigated; a guess is that its window keeps a pending
-  update region.
+- **An update the application ignores no longer holds up idle.** A visible window with an update
+  region counts as something to handle, but an application handles an update event before its
+  next request, which clears the region. A region that is the same at the application's next
+  request is one it ignores (`Launcher` never calls `BeginUpdate`), so it isn't counted again; a
+  new or changed region, or anything in the event queue, still is. `EventState::is_idle_after`
+  compares with the state at the same application's previous request. Not covered: an
+  application that invalidates the same rectangle before every request, as an animation might,
+  looks idle to this.
+- **The boot-time alert is held up by a queued event, not an update.** With the "not shut down
+  properly" alert up, the debug log of the Finder's requests (`RUST_LOG=snow_core::emulator=debug`)
+  shows `queued: 1` and no update regions at every request, 24000 cycles apart: an event that it
+  never takes. Which event it is hasn't been read.
 - **While a menu is pulled down, the Menu Manager changes menus, especially the Apple menu.** An
   occasional read returns `None` then, so drivers retry.
 
@@ -365,8 +375,10 @@ and from the Retro68 samples. The first three groups decide whether the loop can
 rest is coverage that can grow as programs need it.
 
 **Idle detection**
-- Boot-time alerts never read as idle, and the cause is unknown.
-- `Launcher` never reads as idle; the update-event explanation is a guess, not checked.
+- Boot-time alerts never read as idle: the Finder leaves one event in the queue. Which one isn't
+  known.
+- An application that invalidates the same rectangle before every request looks idle, as an
+  update region that stays as it was is ignored.
 - A program that polls `Button()` or the keyboard, as `Raytracer` does, never asks for an event,
   so `wait_idle` can't work and `deploy` reports a failure for a program that launched. There is
   no option to return the windows, or to run a fixed number of cycles, instead.
@@ -416,8 +428,9 @@ rest is coverage that can grow as programs need it.
 
 In rough order:
 
-1. **Find why the boot-time alert never reads as idle.** It may be update regions an application
-   never handles, or system alerts drawn outside any process.
+1. **Find why the boot-time alert never reads as idle.** The Finder has one event queued that
+   it never takes (`queued: 1`). Read the event's type and message from the queue entry
+   (`evtQWhat` at offset 6) to see what it is.
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.

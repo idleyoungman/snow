@@ -2,7 +2,7 @@
 //! windows the Window Manager has to update, read from guest memory.
 
 use super::window::window_record;
-use super::{Guest, lowmem};
+use super::{Guest, Rect, lowmem};
 use crate::bus::Address;
 
 /// What the guest has to handle, short of new input
@@ -13,15 +13,29 @@ pub struct EventState {
     /// Events posted and not yet taken
     pub queued: usize,
     /// Visible windows of the current application with a part to redraw,
-    /// which the Event Manager reports as update events
-    pub windows_to_update: usize,
+    /// which the Event Manager reports as update events: each window's
+    /// address, and the bounds of its update region
+    pub updates: Vec<(Address, Rect)>,
 }
 
 impl EventState {
     /// Whether there is nothing to handle: an application asking for an event
     /// now gets a null event
-    pub const fn is_idle(&self) -> bool {
-        self.queued == 0 && self.windows_to_update == 0
+    pub fn is_idle(&self) -> bool {
+        self.queued == 0 && self.updates.is_empty()
+    }
+
+    /// Whether there is nothing new to handle, given the state at the same
+    /// application's previous request, if it is known.
+    ///
+    /// An application handles an update event before its next request, which
+    /// clears the window's update region. So a region that is still the same
+    /// at the next request is one the application ignores (it never calls
+    /// `BeginUpdate`, or masks update events out), and waiting for it would
+    /// never end. Such a region is not counted. A new or changed region is,
+    /// as is anything in the queue.
+    pub fn is_idle_after(&self, previous: Option<&Self>) -> bool {
+        self.is_idle() || self.queued == 0 && previous.is_some_and(|p| p.updates == self.updates)
     }
 }
 
@@ -71,7 +85,7 @@ pub fn read_event_state(read: impl FnMut(Address) -> Option<u8>) -> Option<Event
     }
 
     let mut windows = 0;
-    let mut windows_to_update = 0;
+    let mut updates = vec![];
     let mut window = guest.ptr(lowmem::WINDOW_LIST)?;
     while window != 0 {
         if window & 1 != 0 || windows == MAX_WINDOWS {
@@ -80,8 +94,8 @@ pub fn read_event_state(read: impl FnMut(Address) -> Option<u8>) -> Option<Event
         windows += 1;
         let visible = guest.u8(window.wrapping_add(window_record::VISIBLE))? != 0;
         let update = guest.region_bounds(window.wrapping_add(window_record::UPDATE_RGN))?;
-        if visible && update.is_some_and(|r| r.top < r.bottom && r.left < r.right) {
-            windows_to_update += 1;
+        if let Some(r) = update.filter(|r| visible && r.top < r.bottom && r.left < r.right) {
+            updates.push((window, r));
         }
         window = guest.ptr(window.wrapping_add(window_record::NEXT_WINDOW))?;
     }
@@ -89,7 +103,7 @@ pub fn read_event_state(read: impl FnMut(Address) -> Option<u8>) -> Option<Event
     Some(EventState {
         application,
         queued,
-        windows_to_update,
+        updates,
     })
 }
 
@@ -166,7 +180,7 @@ mod tests {
             EventState {
                 application: Some("Finder".to_string()),
                 queued: 0,
-                windows_to_update: 0
+                updates: vec![]
             }
         );
         assert!(state.is_idle());
@@ -189,8 +203,35 @@ mod tests {
         put_long(&mut mem, 0x1004, 0x2100);
         put(&mut mem, 0x2100, &[0, 10, 0, 20, 0, 30, 0, 40, 0, 50]);
         let state = state(&mem).unwrap();
-        assert_eq!(state.windows_to_update, 1);
+        assert_eq!(state.updates.len(), 1);
         assert!(!state.is_idle());
+    }
+
+    #[test]
+    fn update_the_application_ignores() {
+        let mut mem = memory();
+        put_long(&mut mem, 0x1004, 0x2100);
+        put(&mut mem, 0x2100, &[0, 10, 0, 20, 0, 30, 0, 40, 0, 50]);
+        let first = state(&mem).unwrap();
+        // New: nothing to compare with, or the update is a different one
+        assert!(!first.is_idle_after(None));
+        let mut other = first.clone();
+        other.updates[0].1.right += 1;
+        assert!(!other.is_idle_after(Some(&first)));
+        assert!(!first.is_idle_after(Some(&state(&memory()).unwrap())));
+        // Still the same at the next request: ignored
+        assert!(first.is_idle_after(Some(&first)));
+        // But not with something queued
+        let mut queued = first.clone();
+        queued.queued = 1;
+        assert!(!queued.is_idle_after(Some(&first)));
+    }
+
+    #[test]
+    fn nothing_to_handle_is_idle_after_anything() {
+        let idle = state(&memory()).unwrap();
+        assert!(idle.is_idle_after(None));
+        assert!(idle.is_idle_after(Some(&idle)));
     }
 
     #[test]
