@@ -56,13 +56,22 @@ use crate::cpu_m68k::regs::{Register, RegisterFile};
 use crate::emulator::comm::{EmulatorSpeed, UserMessageType};
 use crate::mac::scsi::bus::ScsiBus;
 use comm::{
-    Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver,
-    EmulatorStatus, EventWaits, GuestRead, GuestScreen, InputRecording, MemoryNotifierRange,
+    Breakpoint, DrawnText, EmulatorCommand, EmulatorCommandSender, EmulatorEvent,
+    EmulatorEventReceiver, EmulatorStatus, EventWaits, GuestRead, GuestScreen, InputRecording,
+    MemoryNotifierRange,
 };
 
 /// The traps that ask the Event Manager for an event: _WaitNextEvent and
 /// _GetNextEvent
 const EVENT_WAIT_TRAPS: [Word; 2] = [0xA860, 0xA970];
+/// `DrawChar`, `DrawString` and `DrawText`
+const DRAW_TRAPS: [Word; 3] = [
+    crate::util::mac::DRAW_CHAR,
+    crate::util::mac::DRAW_STRING,
+    crate::util::mac::DRAW_TEXT,
+];
+/// More drawn text than this is kept: the oldest goes
+const MAX_DRAWN_TEXT: usize = 5000;
 
 /// Mouse emulation mode
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, strum::EnumIter)]
@@ -493,6 +502,9 @@ pub struct Emulator {
     /// The requests for events that haven't returned: the address each
     /// returns to, and the application that made it
     pending_returns: HashMap<Address, String>,
+    /// The text the guest has drawn, while it is kept: see
+    /// [`EmulatorCommand::SetDrawnTextCapture`]
+    drawn_text: Option<VecDeque<DrawnText>>,
     model: MacModel,
     record_input: Option<InputRecording>,
     replay_input: VecDeque<(Ticks, EmulatorCommand)>,
@@ -665,6 +677,7 @@ impl Emulator {
             event_waits: None,
             event_states: HashMap::new(),
             pending_returns: HashMap::new(),
+            drawn_text: None,
             pending_reads: vec![],
             model,
             record_input: None,
@@ -790,6 +803,7 @@ impl Emulator {
             event_waits: None,
             event_states: HashMap::new(),
             pending_returns: HashMap::new(),
+            drawn_text: None,
             pending_reads: vec![],
             model,
             record_input: None,
@@ -1256,7 +1270,11 @@ impl Emulator {
         //}
 
         if let Some(trap) = self.config.cpu_take_trap_hit() {
-            self.event_wait(trap)?;
+            if DRAW_TRAPS.contains(&trap) {
+                self.capture_drawn_text(trap);
+            } else {
+                self.event_wait(trap)?;
+            }
         }
         for (address, cycles) in self.config.cpu_take_return_hits() {
             if let (Some(waits), Some(application)) = (
@@ -1284,6 +1302,65 @@ impl Emulator {
             self.status_update()?;
         }
         Ok(())
+    }
+
+    /// Watches for the traps that what is being tracked needs
+    fn update_trap_watch(&mut self) {
+        let mut traps = Vec::new();
+        if self.event_waits.is_some() {
+            traps.extend_from_slice(&EVENT_WAIT_TRAPS);
+        }
+        if self.drawn_text.is_some() {
+            traps.extend_from_slice(&DRAW_TRAPS);
+        }
+        self.config.cpu_set_trap_watch(&traps);
+    }
+
+    /// Notes the text a call of `DrawChar`, `DrawString` or `DrawText` draws.
+    /// The CPU has just taken the trap's exception: the call's arguments are
+    /// on the stack above its frame, which is 6 bytes on a 68000 and 8 on the
+    /// others, with their format word. What can't be read is not noted.
+    fn capture_drawn_text(&mut self, trap: Word) {
+        let Some(list) = self.drawn_text.as_mut() else {
+            return;
+        };
+        let config = &mut self.config;
+        let cycles = config.cpu_cycles();
+        let frame: Address = if self.model.cpu_type() == crate::cpu_m68k::M68000 {
+            6
+        } else {
+            8
+        };
+        let args = config.cpu_regs().read_a::<u32>(7).wrapping_add(frame);
+        let call = crate::util::mac::read_draw_call(
+            |addr| config.cpu_inspect_read(addr, false),
+            trap,
+            args,
+        );
+        if let Some(call) = call {
+            while list.len() >= MAX_DRAWN_TEXT {
+                list.pop_front();
+            }
+            list.push_back(DrawnText {
+                cycles,
+                trap,
+                text: call.text,
+                port: call.port,
+                pen: call.pen,
+            });
+        }
+    }
+
+    /// The last `last` pieces of text the guest has drawn since the capture
+    /// was started (`EmulatorCommand::SetDrawnTextCapture`), oldest first.
+    /// None if it isn't on.
+    pub fn drawn_text(&self, last: usize) -> Option<Vec<DrawnText>> {
+        self.drawn_text.as_ref().map(|list| {
+            list.iter()
+                .skip(list.len().saturating_sub(last))
+                .cloned()
+                .collect()
+        })
     }
 
     /// Notes a request for an event by the guest, which has just trapped to
@@ -1858,9 +1935,8 @@ impl Tickable for Emulator {
                         self.send_guest_read(GuestRead::WindowList)?;
                     }
                     EmulatorCommand::SetEventWaitTracking(enable) => {
-                        let traps: &[Word] = if enable { &EVENT_WAIT_TRAPS } else { &[] };
-                        self.config.cpu_set_trap_watch(traps);
                         self.event_waits = enable.then(EventWaits::default);
+                        self.update_trap_watch();
                         self.config.cpu_clear_return_watch();
                         self.pending_returns.clear();
                         self.event_states.clear();
@@ -1879,8 +1955,8 @@ impl Tickable for Emulator {
                     EmulatorCommand::CancelPendingReads => self.pending_reads.clear(),
                     EmulatorCommand::ReadAtNextRequest { application, what } => {
                         if self.event_waits.is_none() {
-                            self.config.cpu_set_trap_watch(&EVENT_WAIT_TRAPS);
                             self.event_waits = Some(EventWaits::default());
+                            self.update_trap_watch();
                         }
                         self.pending_reads.push((application, what));
                     }
@@ -1976,6 +2052,10 @@ impl Tickable for Emulator {
                         );
                     }
                     EmulatorCommand::SetInstructionHistory(v) => self.config.cpu_enable_history(v),
+                    EmulatorCommand::SetDrawnTextCapture(on) => {
+                        self.drawn_text = on.then(VecDeque::new);
+                        self.update_trap_watch();
+                    }
                     EmulatorCommand::SetSystrapHistory(v) => {
                         self.config.cpu_enable_systrap_history(v);
                     }

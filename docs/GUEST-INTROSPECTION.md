@@ -106,6 +106,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `save_state`, `load_state` | A checkpoint of the whole Mac, memory and disk, to a new file, and back to it: see [Saving and restoring the Mac](#saving-and-restoring-the-mac). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls with their `kind`, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
+| `drawn_text` | The text the guest draws with QuickDraw, with the window and where: see [Drawn text](#drawn-text). |
 | `serial` | What the guest writes to its modem port, and its `EXIT <n>` status: see [Output and exit status](#output-and-exit-status-over-the-serial-port). |
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
 | `wait_for` | Runs until a window, or an item in one, is as asked for: see [Waiting for a condition](#waiting-for-a-condition). |
@@ -834,6 +835,36 @@ Its Test menu showed what failures look like, and led to [Why a wait times out](
 Not tried: dragging the window, Cmd-R and Cmd-comma, the Edit menu, the close box, desk
 accessories, and a system error that does show a bomb.
 
+## Drawn text
+
+What a program draws as text, and no structure `state` reads, such as the large counter LoopTest
+draws in its window, the Retro68 console's text, or `Raytracer`'s "pps" box, can be captured:
+`drawn_text` `start`, let the guest run, `read`. It keeps the last 5000 pieces, each with the cycle,
+the port, the pen's place when the call was made (where the text starts), and the characters;
+`read` names the port by the window it is, from the current process's windows as they are when it
+is read, and filters by `window` and `text`.
+
+How: the CPU's trap watch (the one that follows `WaitNextEvent`) also stops on `_DrawChar` (`$A883`),
+`_DrawString` (`$A884`) and `_DrawText` (`$A885`), and the call's arguments are read from the stack
+above the trap's exception frame (6 bytes on a 68000 and 8 on the others): `DrawString` has a
+pointer to a Pascal string, `DrawText` the buffer, the first byte and the count (the last of them on
+top, as Pascal passes them), and `DrawChar` the character in the high byte of a word. The port is
+`thePort`, which is not where A5 points, but one step further: 0(A5) points to QuickDraw's globals,
+whose first field is `thePort` (the first try read the pointer to the globals, so every piece of
+text was in the same "port", at (0, 0)). The A5 is `CurrentA5`, as a call made from the System has
+its own in A5. The pen is `pnLoc` of the port (offset `$30`: vertical, then horizontal).
+The core's `util::mac::read_draw_call` has the reading, with unit tests.
+
+Checked live with LoopTest: after two Increment clicks, the capture had the counter, `"1"` and then
+`"2"`, at (20, 130), which is the `MoveTo(20, 130)` before its `DrawString`; the buttons' titles
+(`"Increment"` at (45, 35), `"Double step"`), which the Control Manager draws; and the window's
+title, `"Count: 1"`, which the Window Manager draws in its own port (named by the port's address,
+`port $000193B0`, as that isn't a window). A window is named by its title now, so text drawn
+before a title changed has the new one. A piece of text is one call, not a line: a program that
+draws a word at a time has a piece for each. Not done: `DrawChar`'s argument is as the Pascal
+rules say (the high byte) but no program tried it, text drawn by `TextEdit` and other managers is
+seen as the routines they call (so it is, when they call these), and graphics.
+
 ## Hierarchical menus
 
 `state` lists a menu's hierarchical menus under `submenus` (`id`, `title`, `items`), and an item that
@@ -1152,9 +1183,9 @@ rest is coverage that can grow as programs need it.
 **Reading the UI**
 - Not read yet: TextEdit fields outside dialogs, List Manager lists, and pop-up menus (hierarchical
   menus are: [Hierarchical menus](#hierarchical-menus)).
-- No capture of QuickDraw text or graphics. The Retro68 console's text, `Raytracer`'s "pps" box
-  and the shapes in `WDEFShell`'s window show only in a `screenshot`. It matters for programs we
-  don't control; one of our own can keep its status in a dialog item or a file.
+- QuickDraw's text is captured ([Drawn text](#drawn-text)), but not its graphics: the shapes in
+  `WDEFShell`'s window, and text that is drawn as pictures or with a program's own fonts, show only
+  in a `screenshot`.
 - `state` lists the running application's windows only, so windows of applications behind it
   aren't seen.
 - Menu item positions are computed only for menus whose items are all the same height; the Apple
@@ -1191,5 +1222,5 @@ In rough order:
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): a document, a System 6 disk.
 4. **More of the UI:** pop-up menus, List Manager lists such as the Standard File
-   dialog's file list, and TextEdit fields outside dialogs. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
-   content no Toolbox structure describes.
+   dialog's file list, and TextEdit fields outside dialogs. Also a capture of QuickDraw's
+   graphics (shapes and pictures), for content no Toolbox structure describes.

@@ -19,12 +19,14 @@ pub fn macroman_to_utf8(bytes: &[u8]) -> String {
         .collect()
 }
 
+mod draw;
 mod events;
 mod menu;
 mod resource;
 pub mod traps;
 mod window;
 
+pub use draw::{DRAW_CHAR, DRAW_STRING, DRAW_TEXT, DrawCall, read_draw_call};
 pub use events::{EventState, in_application_code, read_application, read_event_state};
 pub use menu::{Menu, MenuBar, MenuItem, SystemMenu, read_menu_bar};
 pub use resource::{CodeSegment, CodeSegments, read_code_segments};

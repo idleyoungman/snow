@@ -14,7 +14,7 @@ use snow_core::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
 use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::emulator::Emulator;
 use snow_core::emulator::comm::{
-    ApplicationWaits, Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent,
+    ApplicationWaits, Breakpoint, DrawnText, EmulatorCommand, EmulatorCommandSender, EmulatorEvent,
     EmulatorEventReceiver, EmulatorSpeed, EventWaits, GuestRead,
 };
 use snow_core::emulator::save::load_state_header;
@@ -767,6 +767,19 @@ impl Driver {
     /// first, or none if it isn't kept
     pub fn instruction_history(&mut self, last: usize) -> Option<Vec<HistoryEntry>> {
         self.emu.instruction_history(last)
+    }
+
+    /// Starts or stops keeping the text the guest draws with QuickDraw:
+    /// starting begins a new list
+    pub fn set_drawn_text_capture(&mut self, on: bool) -> Result<()> {
+        self.cmd.send(EmulatorCommand::SetDrawnTextCapture(on))?;
+        self.pump()
+    }
+
+    /// The last `last` pieces of text drawn since the capture was started,
+    /// oldest first, or none if it isn't on
+    pub fn drawn_text(&self, last: usize) -> Option<Vec<DrawnText>> {
+        self.emu.drawn_text(last)
     }
 
     // ---- Starting a program without a reboot

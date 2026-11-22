@@ -168,6 +168,10 @@ pub enum EmulatorCommand {
     SetPeripheralDebug(bool),
     SccReceiveData(SccCh, Vec<u8>),
     SetSystrapHistory(bool),
+    /// Starts or stops keeping the text the guest draws with QuickDraw
+    /// (`DrawString`, `DrawText` and `DrawChar`): see [`DrawnText`]. Starting
+    /// begins a new list.
+    SetDrawnTextCapture(bool),
     /// Starts or stops tracking the guest's requests for events, for
     /// [`EmulatorCommand::ReadEventWaits`]
     SetEventWaitTracking(bool),
@@ -584,4 +588,20 @@ mod event_waits_tests {
         assert!(w.applications.is_empty());
         assert_eq!(w.last_application, None);
     }
+}
+
+/// Text drawn with QuickDraw, as the call had it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnText {
+    /// The cycle of the call
+    pub cycles: crate::tickable::Ticks,
+    /// The routine: `$A883` for `DrawChar`, `$A884` for `DrawString` and `$A885` for `DrawText`
+    pub trap: u16,
+    /// The characters, as the guest has them (MacRoman)
+    pub text: Vec<u8>,
+    /// The `GrafPort` drawn in, which for a window is the `WindowPtr`
+    pub port: crate::bus::Address,
+    /// The pen's place in the port's own coordinates when the call was made,
+    /// where the text starts (its baseline): horizontal, then vertical
+    pub pen: (i16, i16),
 }

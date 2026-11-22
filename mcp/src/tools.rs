@@ -81,6 +81,7 @@ impl Server {
             "cpu" => self.cpu(args),
             "trap_history" => self.trap_history(args),
             "instruction_history" => self.instruction_history(args),
+            "drawn_text" => self.drawn_text(args),
             "serial" => self.serial(args),
             "save_state" => self.save_state(args),
             "load_state" => self.load_state(args),
@@ -774,6 +775,82 @@ impl Server {
         }
     }
 
+    /// The text the guest draws with QuickDraw
+    fn drawn_text(&mut self, args: &Value) -> Result<ToolResult> {
+        let action = opt_str(args, "action").unwrap_or("read");
+        let d = self.driver()?;
+        match action {
+            "start" => {
+                d.set_drawn_text_capture(true)?;
+                Ok(ToolResult::text(
+                    "keeping the text the guest draws (DrawString, DrawText, DrawChar), the last 5000 \
+                     pieces; read them with action read",
+                ))
+            }
+            "stop" => {
+                d.set_drawn_text_capture(false)?;
+                Ok(ToolResult::text("stopped keeping drawn text"))
+            }
+            "read" => {
+                let count = args
+                    .get("count")
+                    .map(|v| v.as_u64().context("count is a number of pieces of text"))
+                    .transpose()?
+                    .map_or(40, |n| n.clamp(1, MAX_HISTORY)) as usize;
+                // All of it is read, to filter before the last `count` are kept
+                let all = d
+                    .drawn_text(usize::MAX)
+                    .context("not keeping drawn text: start it first, with action start")?;
+                // The windows, to name the ports by: the current process's
+                let titles: std::collections::HashMap<u32, String> = d
+                    .windows(None, REQUEST_BUDGET)
+                    .map(|list| list.windows.into_iter().map(|w| (w.ptr, w.title)).collect())
+                    .unwrap_or_default();
+                let in_window = opt_str(args, "window").map(str::to_lowercase);
+                let containing = opt_str(args, "text").map(str::to_lowercase);
+                let lines: Vec<String> = all
+                    .iter()
+                    .map(|t| {
+                        let window = titles.get(&t.port).map_or_else(
+                            || format!("port ${:08X}", t.port),
+                            |w| w.trim().to_string(),
+                        );
+                        let text = snow_core::util::mac::macroman_to_utf8(&t.text);
+                        (t, window, text)
+                    })
+                    .filter(|(_, window, text)| {
+                        in_window
+                            .as_ref()
+                            .is_none_or(|w| window.to_lowercase().contains(w))
+                            && containing
+                                .as_ref()
+                                .is_none_or(|c| text.to_lowercase().contains(c))
+                    })
+                    .map(|(t, window, text)| {
+                        format!(
+                            "cycle {}  [{window}] ({}, {})  {text:?}",
+                            t.cycles, t.pen.0, t.pen.1
+                        )
+                    })
+                    .collect();
+                let shown = &lines[lines.len().saturating_sub(count)..];
+                let mut out = format!(
+                    "{} pieces of text drawn, {} match, the last {} shown, oldest first; now is cycle {}\n",
+                    all.len(),
+                    lines.len(),
+                    shown.len(),
+                    d.cycles()
+                );
+                for line in shown {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                Ok(ToolResult::text(out))
+            }
+            other => bail!("no action {other:?}: start, stop or read"),
+        }
+    }
+
     /// What the guest writes to a serial port, and what it is sent
     fn serial(&mut self, args: &Value) -> Result<ToolResult> {
         let port = match opt_str(args, "port").unwrap_or("modem") {
@@ -1393,6 +1470,28 @@ fn specs() -> Vec<ToolSpec> {
                     "port": {"type": "string", "description": "modem (default) or printer"},
                     "since": {"type": "integer", "description": "For read: the cursor, the `next` of an earlier read (default 0)"},
                     "text": {"type": "string", "description": "For send: what to send"},
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "drawn_text",
+            description: "The text the guest draws with QuickDraw (DrawString, DrawText, DrawChar): what \
+                shows on the screen as text and in no structure `state` reads, such as the text a \
+                program draws in its window, the Retro68 console's, or a counter. Start keeping it \
+                (action `start`, which begins a new list of up to 5000), let the guest run, then `read` \
+                the last `count` pieces, oldest first, each with the cycle, the window it was drawn in \
+                (by title, for the current process's windows), the pen's place in the window when the \
+                call was made (where the text starts: horizontal, vertical) and the text. `window` and \
+                `text` keep only those with that in the window's title or the text. `stop` ends it. A \
+                program that draws its text another way (CopyBits of pictures, its own fonts) isn't \
+                seen.".into(),
+            schema: object(
+                &json!({
+                    "action": {"type": "string", "description": "start, stop or read (default)"},
+                    "count": {"type": "integer", "description": "Pieces of text to show (default 40, at most 500)"},
+                    "window": {"type": "string", "description": "Only text drawn in a window whose title contains this"},
+                    "text": {"type": "string", "description": "Only text containing this"},
                 }),
                 &[],
             ),
