@@ -175,6 +175,15 @@ impl Server {
             disks,
             pram,
             ram_mb: ram_mb(args),
+            ethernet_scsi_id: args
+                .get("ethernet_scsi_id")
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|id| *id <= 6)
+                        .map(|id| id as usize)
+                        .context("ethernet_scsi_id is a SCSI ID, 0 to 6")
+                })
+                .transpose()?,
         };
         let model = self.start(&config)?;
         // Whatever program the symbols were for isn't known to be there
@@ -214,6 +223,7 @@ impl Server {
             disks: vec![deployed.disk.clone()],
             pram: deployed.pram.clone(),
             ram_mb: ram_mb(args),
+            ethernet_scsi_id: None,
         };
         self.start(&config)?;
         let mut report = Map::new();
@@ -1225,6 +1235,9 @@ fn specs() -> Vec<ToolSpec> {
                         "description": "Hard disk images, at SCSI IDs 0 and up; the first boots"},
                     "pram": {"type": "string", "description": "Path of the PRAM image to keep, if any"},
                     "ram_mb": {"type": "integer", "description": "RAM size in MB (default 32)"},
+                    "ethernet_scsi_id": {"type": "integer", "description": "Attach a DaynaPORT SCSI/Link Ethernet \
+                        adapter at this SCSI ID (not one a disk is at; the Dayna drivers are found at 3), linked to \
+                        Snow's userland NAT: a gateway at 10.0.0.1 that does TCP and UDP, not ping"},
                 }),
                 &["rom", "disks"],
             ),
@@ -1832,6 +1845,20 @@ mod tests {
             panic!()
         };
         assert!(t.contains("pristine"), "{t}");
+    }
+
+    #[test]
+    fn boot_checks_the_ethernet_scsi_id() {
+        let mut server = Server::default();
+        let r = server.call(
+            "boot",
+            &json!({"rom": "r.bin", "disks": ["/x/runs/disk.img"], "ethernet_scsi_id": 7}),
+        );
+        assert!(r.is_error);
+        let Content::Text(t) = &r.content[0] else {
+            panic!()
+        };
+        assert!(t.contains("ethernet_scsi_id"), "{t}");
     }
 
     #[test]

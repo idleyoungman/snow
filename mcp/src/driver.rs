@@ -20,6 +20,7 @@ use snow_core::emulator::comm::{
 use snow_core::emulator::save::load_state_header;
 use snow_core::keymap::{KeyEvent, Keymap};
 use snow_core::mac::MacModel;
+use snow_core::mac::scsi::ethernet::EthernetLinkType;
 use snow_core::mac::scc::SccCh;
 use snow_core::renderer::DisplayBuffer;
 use snow_core::tickable::Tickable;
@@ -120,6 +121,9 @@ pub struct BootConfig {
     /// Where PRAM is kept; none for a fresh one that isn't saved
     pub pram: Option<PathBuf>,
     pub ram_mb: usize,
+    /// The SCSI ID of a DaynaPORT Ethernet adapter, linked to the userland
+    /// NAT, if the Mac has one
+    pub ethernet_scsi_id: Option<usize>,
 }
 
 /// The latest answer to each kind of read, `Some(None)` if the guest couldn't
@@ -203,6 +207,14 @@ impl Driver {
         for (id, disk) in config.disks.iter().enumerate() {
             emu.create_cmd_sender()
                 .send(EmulatorCommand::ScsiAttachHdd(id, disk.clone()))?;
+        }
+        if let Some(id) = config.ethernet_scsi_id {
+            if id < config.disks.len() {
+                bail!("SCSI ID {id} has a disk: the adapter needs an ID of its own");
+            }
+            let tx = emu.create_cmd_sender();
+            tx.send(EmulatorCommand::ScsiAttachEthernet(id))?;
+            tx.send(EmulatorCommand::EthernetSetLink(id, EthernetLinkType::NAT))?;
         }
         Self::running(
             emu,
