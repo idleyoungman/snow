@@ -999,7 +999,7 @@ In rough order:
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
 3. **More tools for the control surface.** An instruction trace, and
-   global variables for the debugger ([Symbols](#symbols)). `snow-drive` could
+   the program's output and exit status over the serial port. `snow-drive` could
    become a thin command-line client of the crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
