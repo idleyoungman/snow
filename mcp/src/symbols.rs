@@ -98,12 +98,34 @@ pub struct Symbol {
     pub segment: i16,
 }
 
+/// A global variable: a symbol in the program's data or bss
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Global {
+    pub name: String,
+    /// The address it is linked at
+    pub address: u32,
+    pub size: u32,
+}
+
+/// The program's globals, which a multi-segment program keeps in its A5
+/// world: the data and then the bss end where A5 points, so a global is at
+/// `A5 - (end - address)`, `end` being the link address of the end of the bss
+/// (Retro68's relocate.c: `data_displacement = a5 - _ebss`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Data {
+    pub globals: Vec<Global>,
+    pub end: u32,
+}
+
 /// What is in an ELF file that matters here
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Elf {
     pub sections: Vec<CodeSection>,
     /// In the order of the file's symbol table
     pub symbols: Vec<Symbol>,
+    /// The global variables, if the program keeps them in its A5 world (is
+    /// multi-segment: the linker says so with the symbol `_MULTISEG_APP`)
+    pub data: Option<Data>,
     /// The source lines, if the program has debug info and it could be read
     pub lines: Option<LineTable>,
     /// Why there are no lines, or what is missing from them
@@ -137,6 +159,17 @@ pub fn parse_elf(bytes: &[u8]) -> Result<Elf> {
             segment_of_section.insert(i as u16, segment);
         }
     }
+    // `.data` is program bits and `.bss` is NOBITS (8)
+    let mut data_sections = BTreeMap::new();
+    for (i, section) in file.sections.iter().enumerate() {
+        if matches!(
+            (section.kind, section.name.as_str()),
+            (1, ".data") | (8, ".bss")
+        ) {
+            data_sections.insert(i as u16, section);
+        }
+    }
+    let end = data_sections.values().map(|s| s.addr + s.size).max();
     let symtab = file
         .sections
         .iter()
@@ -149,12 +182,29 @@ pub fn parse_elf(bytes: &[u8]) -> Result<Elf> {
     let strings = file.data(strings)?;
 
     let mut symbols = Vec::new();
+    let mut globals = Vec::new();
+    let mut multiseg = false;
     for entry in file.data(symtab)?.chunks_exact(16) {
         let name_at = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
         let address = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
         let size = u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]);
         let kind = entry[12] & 0x0F;
         let section = u16::from_be_bytes([entry[14], entry[15]]);
+        if data_sections.contains_key(&section) && matches!(kind, 0 | 1) && size != 0 {
+            let name = c_string(strings, name_at)?;
+            if !name.is_empty() && !name.starts_with(['.', '$']) {
+                globals.push(Global {
+                    name,
+                    address,
+                    size,
+                });
+            }
+            continue;
+        }
+        // An absolute symbol, 1 if the program is multi-segment
+        if section == 0xFFF1 && address == 1 && c_string(strings, name_at)? == "_MULTISEG_APP" {
+            multiseg = true;
+        }
         // Functions and labels in code: not sections, files, or data
         let Some(&segment) = segment_of_section.get(&section) else {
             continue;
@@ -175,9 +225,11 @@ pub fn parse_elf(bytes: &[u8]) -> Result<Elf> {
         });
     }
     let (lines, lines_note) = read_lines(&file);
+    let data = end.filter(|_| multiseg).map(|end| Data { globals, end });
     Ok(Elf {
         sections,
         symbols,
+        data,
         lines,
         lines_note,
     })
@@ -229,6 +281,9 @@ pub struct SymbolTable {
     starts: BTreeMap<i16, u32>,
     lines: Option<LineTable>,
     lines_note: Option<String>,
+    data: Option<Data>,
+    /// The program's A5, where its globals are placed
+    a5: Option<u32>,
 }
 
 impl SymbolTable {
@@ -242,7 +297,23 @@ impl SymbolTable {
             starts: BTreeMap::new(),
             lines: elf.lines,
             lines_note: elf.lines_note,
+            data: elf.data,
+            a5: None,
         }
+    }
+
+    /// Takes where the program's A5 world is now: None if it isn't known, and
+    /// then the globals have no address
+    pub fn place_a5(&mut self, a5: Option<u32>) {
+        self.a5 = a5;
+    }
+
+    /// The address in the guest of a global variable of the program, and its
+    /// size, if the program's A5 is known
+    pub fn global(&self, name: &str) -> Option<(u32, u32)> {
+        let (data, a5) = (self.data.as_ref()?, self.a5?);
+        let global = data.globals.iter().find(|g| g.name == name)?;
+        Some((a5.wrapping_sub(data.end - global.address), global.size))
     }
 
     /// Takes where the segments are now: those that aren't loaded are gone
@@ -342,6 +413,8 @@ impl SymbolTable {
             "lines": self.lines.as_ref().map(LineTable::row_count),
             "lines_note": self.lines_note,
             "placed": self.is_placed(),
+            "globals": self.data.as_ref().map(|d| d.globals.len()),
+            "a5": self.a5.map(|a| format!("${a:08X}")),
             "segments": segments,
         })
     }
@@ -363,6 +436,7 @@ impl Symbolize for SymbolTable {
             .iter()
             .filter(|s| s.name == name)
             .find_map(|s| self.runtime(s))
+            .or_else(|| self.global(name).map(|(address, _)| address))
     }
 
     fn line_of(&self, address: u32) -> Option<SourceLine> {
@@ -495,6 +569,35 @@ mod tests {
                 ("file.c", 0, 0, 4, 0xFFF1),
             ],
         )
+    }
+
+    #[test]
+    fn globals_are_below_a5_by_their_distance_from_the_end_of_the_bss() {
+        let mut elf = parse_elf(&program()).unwrap();
+        elf.data = Some(Data {
+            globals: vec![
+                Global {
+                    name: "gCount".into(),
+                    address: 0xD904,
+                    size: 4,
+                },
+                Global {
+                    name: "gLast".into(),
+                    address: 0xDD2C,
+                    size: 4,
+                },
+            ],
+            end: 0xDD30,
+        });
+        let mut t = SymbolTable::new("Prog", Path::new("P.gdb"), elf);
+        // Without A5 they have no address
+        assert_eq!(t.address_of("gCount"), None);
+        t.place_a5(Some(0x0050_0000));
+        assert_eq!(t.global("gLast"), Some((0x0050_0000 - 4, 4)));
+        assert_eq!(t.address_of("gCount"), Some(0x0050_0000 - 0x42C));
+        assert_eq!(t.address_of("nothing"), None);
+        t.place_a5(None);
+        assert_eq!(t.address_of("gLast"), None);
     }
 
     #[test]

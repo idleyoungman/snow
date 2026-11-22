@@ -539,8 +539,19 @@ Checked live, with LoopTest:
 - 101 tests in the MCP crate, 10 for the ELF reader and the table, 4 for symbols in the debugger's
   vocabulary, and 11 in the core for the resource maps.
 
-Not done: global variables and the data segment (`memory gCount`: the data is in the A5 world,
-which is placed differently), C++ names (they stay mangled), symbols for a second program at once,
+### Global variables
+
+A multi-segment Retro68 program (the linker's `_MULTISEG_APP` symbol is 1) keeps its globals in its
+A5 world: the data and bss end where A5 points, so a global is at `A5 - (end - link address)`, `end`
+being the link address of the end of the bss (`relocate.c`: `data_displacement = a5 - _ebss`).
+`CurrentA5` (`$904`) is read with the CODE segments, so the globals are placed when the code is,
+and a global's name is an address in any tool that takes one: `memory gCount`, `write_memory gShout
+01`, `breakpoint write gCount`. `symbols` status says how many globals there are and where A5 is.
+Checked against a real Retro68 build's file (`Realloc.code.bin.gdb`: the end, `$DD30`, is its
+`_ebss`, and its 17 data symbols are read), not yet live. A single-segment program allocates its bss
+elsewhere and has no globals here. A static local (`savedSecs.1`) is named as the linker has it.
+
+Not done: C++ names (they stay mangled), symbols for a second program at once,
 and the System's or the ROM's. Source lines are below.
 
 ### Source lines

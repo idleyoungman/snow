@@ -39,6 +39,9 @@ mod lowmem {
 
     /// The Event Manager's event queue header
     pub const EVENT_QUEUE: Address = 0x014A;
+    /// The current application's A5 world (pointer): its globals are just
+    /// below it
+    pub const CURRENT_A5: Address = 0x0904;
     /// Name of the current application (Str31)
     pub const CUR_AP_NAME: Address = 0x0910;
     /// Size of the scrap (long)

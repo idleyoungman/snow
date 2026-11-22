@@ -160,6 +160,9 @@ pub struct CodeSegments {
     /// As for [`super::WindowList::application`]
     pub application: Option<String>,
     pub segments: Vec<CodeSegment>,
+    /// `CurrentA5`, the application's A5 world, which its global variables
+    /// are below. The current application's, as the segments are.
+    pub a5: Option<Address>,
 }
 
 /// The size of the header of a 'CODE' resource, what the Segment Loader keeps
@@ -191,9 +194,11 @@ pub fn read_code_segments(read: impl FnMut(Address) -> Option<u8>) -> Option<Cod
             }
         })
         .collect();
+    let a5 = guest.ptr(lowmem::CURRENT_A5).filter(|&a5| a5 != 0);
     Some(CodeSegments {
         application,
         segments,
+        a5,
     })
 }
 
@@ -353,6 +358,9 @@ mod tests {
     fn code_segments_start_after_the_resources_header_whichever_it_is() {
         let mut mem = memory(0x1000);
         with_application(&mut mem, "LoopTest");
+        for (i, b) in 0x5000u32.to_be_bytes().iter().enumerate() {
+            mem.insert(0x0904 + i as u32, *b);
+        }
         put_map(
             &mut mem,
             0x1000,
@@ -380,6 +388,7 @@ mod tests {
                         size: Some(0x40 - 0x28)
                     },
                 ],
+                a5: Some(0x5000),
             })
         );
     }

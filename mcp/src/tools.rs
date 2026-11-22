@@ -280,12 +280,14 @@ impl Server {
         if let Ok(found) = d.code_segments(None, 0) {
             if found.application.as_deref() == Some(table.application.as_str()) {
                 table.place(&found.segments);
+                table.place_a5(found.a5);
                 return true;
             }
         }
         if may_wait && d.halted().is_none() {
             if let Ok(found) = d.code_segments(Some(&table.application), SYMBOL_WAIT) {
                 table.place(&found.segments);
+                table.place_a5(found.a5);
                 return true;
             }
         }
