@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use snow_core::cpu_m68k::cpu::SystrapHistoryEntry;
-use snow_core::cpu_m68k::regs::RegisterFile;
+use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::emulator::Emulator;
 use snow_core::emulator::comm::{
     Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver,
@@ -553,6 +553,19 @@ impl Driver {
     /// them, with None for what can't be read. Reading changes nothing.
     pub fn read_memory(&mut self, addr: u32, len: usize) -> Vec<Option<u8>> {
         self.emu.read_memory(addr, len)
+    }
+
+    /// Writes `data` at the logical address `addr`. Returns how many bytes
+    /// were written: fewer than there are if one can't be, such as ROM.
+    pub fn write_memory(&mut self, addr: u32, data: &[u8]) -> usize {
+        self.emu.write_memory(addr, data)
+    }
+
+    /// Sets a register. Setting the PC refills the CPU's prefetch.
+    pub fn write_register(&mut self, register: Register, value: u32) -> Result<()> {
+        self.cmd
+            .send(EmulatorCommand::WriteRegister(register, value))?;
+        self.pump()
     }
 
     pub fn breakpoints(&self) -> Vec<Breakpoint> {

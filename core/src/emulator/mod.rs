@@ -1500,6 +1500,20 @@ impl Emulator {
             .collect()
     }
 
+    /// Writes `data` to memory from the logical address `addr`, as the CPU sees
+    /// it, without the CPU's side effects. Stops at the first byte that can't be
+    /// written and returns how many were.
+    pub fn write_memory(&mut self, addr: Address, data: &[u8]) -> usize {
+        data.iter()
+            .enumerate()
+            .take_while(|&(i, &byte)| {
+                self.config
+                    .cpu_inspect_write(addr.wrapping_add(i as Address), byte, false)
+                    .is_some()
+            })
+            .count()
+    }
+
     /// The A-line traps the guest has called since the history was switched on
     /// (`EmulatorCommand::SetSystrapHistory`), oldest first. None if it is off.
     pub fn systrap_history(&mut self) -> Option<Vec<SystrapHistoryEntry>> {

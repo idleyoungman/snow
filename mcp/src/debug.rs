@@ -7,7 +7,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use snow_core::cpu_m68k::disassembler::Disassembler;
-use snow_core::cpu_m68k::regs::RegisterFile;
+use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::emulator::comm::{Breakpoint, BusBreakpoint};
 use snow_core::util::mac::traps::{TRAPS, trap_name, vector_name};
 
@@ -127,6 +127,54 @@ fn number_or_register(term: &str, regs: &RegisterFile, syms: &dyn Symbolize) -> 
             })?,
         },
     })
+}
+
+// ---- Writing
+
+/// The register a name is: `pc`, `sr`, `d0` to `d7`, `a0` to `a7` (`sp` is
+/// `a7`), `usp`, `isp`, `vbr`
+pub fn parse_register(name: &str) -> Result<Register> {
+    let lower = name.trim().to_ascii_lowercase();
+    let numbered = |prefix: char| {
+        lower
+            .strip_prefix(prefix)
+            .filter(|n| n.len() == 1)
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n < 8)
+    };
+    Ok(match lower.as_str() {
+        "pc" => Register::PC,
+        "sr" => Register::SR,
+        "sp" => Register::An(7),
+        "usp" => Register::USP,
+        "isp" => Register::ISP,
+        "vbr" => Register::VBR,
+        _ => match (numbered('a'), numbered('d')) {
+            (Some(n), _) => Register::An(n),
+            (_, Some(n)) => Register::Dn(n),
+            _ => bail!("no register {name:?}: pc, sr, d0 to d7, a0 to a7, sp, usp, isp or vbr"),
+        },
+    })
+}
+
+/// Bytes from hex digits, which may have spaces, `$` or `0x` in them:
+/// `4E71`, `4E 71`, `$4E71`
+pub fn parse_bytes(text: &str) -> Result<Vec<u8>> {
+    let digits: String = text
+        .replace("0x", " ")
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '$')
+        .collect();
+    if digits.is_empty() || digits.len() % 2 != 0 {
+        bail!("bytes are an even number of hex digits, two to a byte: `4E71` or `4E 71`");
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&digits[i..i + 2], 16)
+                .with_context(|| format!("{:?} isn't hex", &digits[i..i + 2]))
+        })
+        .collect()
 }
 
 // ---- Breakpoints
@@ -464,6 +512,27 @@ pub fn stop_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registers_by_name() {
+        assert_eq!(parse_register("PC").unwrap(), Register::PC);
+        assert_eq!(parse_register("sp").unwrap(), Register::An(7));
+        assert_eq!(parse_register("a3").unwrap(), Register::An(3));
+        assert_eq!(parse_register(" d0 ").unwrap(), Register::Dn(0));
+        for bad in ["d8", "a10", "x", "d"] {
+            assert!(parse_register(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bytes_from_hex() {
+        assert_eq!(parse_bytes("4E71").unwrap(), [0x4E, 0x71]);
+        assert_eq!(parse_bytes("4e 71 $0A").unwrap(), [0x4E, 0x71, 0x0A]);
+        assert_eq!(parse_bytes("0x4E71").unwrap(), [0x4E, 0x71]);
+        for bad in ["", "4E7", "zz"] {
+            assert!(parse_bytes(bad).is_err(), "{bad:?}");
+        }
+    }
 
     fn regs() -> RegisterFile {
         let mut r = RegisterFile::new();

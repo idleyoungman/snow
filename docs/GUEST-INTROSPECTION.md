@@ -462,7 +462,13 @@ A stall of 187 s on one click, right after switching trap recording on, happened
 come back in three tries; recording costs nothing measurable (20M cycles in 0.46 s with it on and
 off). The cause is not known.
 
-Not done: writing memory or registers, a condition on a breakpoint (a register value, a count), an
+`write_memory` patches the guest's memory (hex bytes at an address, as `memory` takes one) and shows
+what is there after; it stops at the first byte that can't be written (ROM) and says so.
+`write_register` sets pc, sr, d0-d7, a0-a7, usp, isp or vbr, and returns the registers; a PC write
+refills the prefetch, so a step or resume goes on from there. Both are unit-tested for their parsing
+only: not yet run against a booted Mac.
+
+Not done: a condition on a breakpoint (a register value, a count), an
 instruction trace (the core has `SetInstructionHistory`), breakpoints
 that survive `load_state` (a restored Mac has the ones in its state; not checked), other CPUs'
 exception frames than the 68040's (the frame is read as SR, PC, and a word: the 68000's group 0
@@ -929,9 +935,7 @@ rest is coverage that can grow as programs need it.
   error that shows a bomb isn't recognised.
 - No exit status or program output, except in a file the program writes and flushes
   ([Getting results out](#getting-results-out)). A file it doesn't flush may not be on the disk.
-- The debugger reads and stops; it can't change anything. Writing memory and registers
-  (`EmulatorCommand::InspectWrite` and `WriteRegister` exist in the core), conditions on a
-  breakpoint, and a trace of instructions aren't there. See [The debugger](#the-debugger). Names
+- The debugger can write memory and registers, but not breakpoint conditions, and a trace of instructions aren't there. See [The debugger](#the-debugger). Names
   for a program's code are: [Symbols](#symbols).
 
 **Deploy and launch**
@@ -980,8 +984,8 @@ In rough order:
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **More tools for the control surface.** Writing memory and registers, an instruction trace, and
-   source lines and global variables for the debugger ([Symbols](#symbols)). `snow-drive` could
+3. **More tools for the control surface.** An instruction trace, and
+   global variables for the debugger ([Symbols](#symbols)). `snow-drive` could
    become a thin command-line client of the crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then

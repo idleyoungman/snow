@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+use snow_core::cpu_m68k::regs::Register;
 
 use crate::condition::Condition;
 use crate::debug;
@@ -69,6 +70,8 @@ impl Server {
             "symbols" => self.symbols_tool(args),
             "registers" => self.registers(),
             "memory" => self.memory(args),
+            "write_memory" => self.write_memory(args),
+            "write_register" => self.write_register(args),
             "disassemble" => self.disassemble(args),
             "breakpoint" => self.breakpoint(args),
             "cpu" => self.cpu(args),
@@ -486,6 +489,38 @@ impl Server {
                 .map_or(DEFAULT_MEMORY_BYTES, |n| n.min(MAX_MEMORY_BYTES)) as usize;
         let bytes = d.read_memory(address, length);
         Ok(ToolResult::text(debug::hex_dump(address, &bytes)))
+    }
+
+    fn write_memory(&mut self, args: &Value) -> Result<ToolResult> {
+        self.refresh_symbols_if_stopped();
+        let (d, symbols) = self.debugger()?;
+        let address = debug::parse_address(str_arg(args, "address")?, &d.registers(), symbols)?;
+        let bytes = debug::parse_bytes(str_arg(args, "bytes")?)?;
+        let written = d.write_memory(address, &bytes);
+        if written < bytes.len() {
+            bail!(
+                "wrote {written} of {} bytes at ${address:08X}: ${:08X} can't be written (ROM, or \
+                 nothing there)",
+                bytes.len(),
+                address.wrapping_add(written as u32)
+            );
+        }
+        let after = d.read_memory(address, bytes.len());
+        Ok(ToolResult::text(debug::hex_dump(address, &after)))
+    }
+
+    fn write_register(&mut self, args: &Value) -> Result<ToolResult> {
+        let (d, symbols) = self.debugger()?;
+        let register = debug::parse_register(str_arg(args, "register")?)?;
+        // The value is an address in the sense of memory: a number, or a
+        // register, a function, with an offset
+        let value = debug::parse_address(str_arg(args, "value")?, &d.registers(), symbols)?;
+        if register == Register::PC && value & 1 != 0 {
+            bail!("the PC must be even: ${value:X} isn't");
+        }
+        d.write_register(register, value)?;
+        let registers = debug::format_registers(&d.registers(), symbols);
+        Ok(ToolResult::text(registers.to_string()))
     }
 
     fn disassemble(&mut self, args: &Value) -> Result<ToolResult> {
@@ -1072,6 +1107,33 @@ fn specs() -> Vec<ToolSpec> {
                     "length": {"type": "integer", "description": "Bytes (default 64, at most 4096)"},
                 }),
                 &["address"],
+            ),
+        },
+        ToolSpec {
+            name: "write_memory",
+            description: "Writes bytes into the guest's memory, as the CPU sees it (logical addresses), \
+                and shows what is there after. For patching code (`4E71` is a NOP), and data. ROM \
+                can't be written. `address` is as for memory.".into(),
+            schema: object(
+                &json!({
+                    "address": {"type": "string", "description": "As for memory: $hex, a register, a function, file.c:line, with an optional offset"},
+                    "bytes": {"type": "string", "description": "Hex digits, two to a byte: `4E71`, `4E 71`"},
+                }),
+                &["address", "bytes"],
+            ),
+        },
+        ToolSpec {
+            name: "write_register",
+            description: "Sets a CPU register: pc, sr, d0-d7, a0-a7 (sp is a7), usp, isp or vbr, and \
+                returns the registers. Setting pc moves where the CPU goes on: with the CPU stopped \
+                (cpu halt), a step or resume continues from there. `value` is as an address for \
+                memory: $hex, decimal, another register, or a function, with an offset.".into(),
+            schema: object(
+                &json!({
+                    "register": {"type": "string", "description": "pc, sr, d0-d7, a0-a7, sp, usp, isp or vbr"},
+                    "value": {"type": "string", "description": "$hex, decimal, a register, or a function, with an optional +/- offset"},
+                }),
+                &["register", "value"],
             ),
         },
         ToolSpec {
