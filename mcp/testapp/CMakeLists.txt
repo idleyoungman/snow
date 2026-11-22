@@ -53,3 +53,16 @@ target_include_directories(RustHello PRIVATE rusthello/gen rusthello/eurydice)
 # that <endian.h> is
 target_compile_options(RustHello PRIVATE -include sys/endian.h)
 target_compile_definitions(RustHello PRIVATE __USE_SYSTEM_ENDIAN_H__)
+
+# RustHelloNative: the same, with the Rust compiled by rustc to 68k (rusthello/native, target
+# m68k-unknown-none-elf) instead of through Eurydice and C. Build the object first, with the
+# nightly that has the target (see build.sh for why an object, and not a library):
+#
+#   rusthello/native/build.sh <folder>
+#   cmake ... -DRUSTHELLO_NATIVE_OBJ=<folder>/rusthello.o
+set(RUSTHELLO_NATIVE_OBJ "" CACHE FILEPATH "rusthello.o, from rusthello/native/build.sh")
+if(RUSTHELLO_NATIVE_OBJ)
+    add_application(RustHelloNative rusthello/main.c ${RUSTHELLO_NATIVE_OBJ})
+    target_compile_definitions(RustHelloNative PRIVATE RUSTHELLO_NATIVE)
+    set_source_files_properties(${RUSTHELLO_NATIVE_OBJ} PROPERTIES EXTERNAL_OBJECT true GENERATED true)
+endif()

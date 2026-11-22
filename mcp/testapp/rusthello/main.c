@@ -13,12 +13,28 @@
 #include <string.h>
 #include <stdio.h>
 
+#ifdef RUSTHELLO_NATIVE
+/* hello.rs compiled to 68k by rustc itself (native/), not through C */
+#include <stdint.h>
+size_t rust_greeting(uint8_t *buf, size_t cap);
+uint32_t rust_fib(uint32_t n);
+#else
 #include "hello.h"
+#endif
 
 static void Draw(WindowPtr w)
 {
+#ifdef RUSTHELLO_NATIVE
+    uint8_t buf[32];
+    size_t len = rust_greeting(buf, sizeof buf);
+#define GREETING buf
+#define FIB(n) rust_fib(n)
+#else
     Eurydice_arr_ec buf;
     size_t len = hello_greeting(&buf);
+#define GREETING buf.data
+#define FIB(n) hello_fib(n)
+#endif
     unsigned char text[34];
     char fib[32];
 
@@ -27,12 +43,12 @@ static void Draw(WindowPtr w)
     TextSize(18);
 
     text[0] = (unsigned char)len;
-    memcpy(text + 1, buf.data, len);
+    memcpy(text + 1, GREETING, len);
     MoveTo(20, 40);
     DrawString(text);
 
     TextSize(12);
-    snprintf(fib + 1, sizeof fib - 1, "fib(20) = %lu, from Rust", (unsigned long)hello_fib(20));
+    snprintf(fib + 1, sizeof fib - 1, "fib(20) = %lu, from Rust", (unsigned long)FIB(20));
     fib[0] = (char)strlen(fib + 1);
     MoveTo(20, 70);
     DrawString((unsigned char *)fib);
