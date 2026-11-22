@@ -478,8 +478,18 @@ core's habit of putting the whole history in every status update (`set_history_e
 a frontend that shows it wants. Checked live: stopped at `ShowState` after an Increment click, the
 trace showed `DoContent` loading `gCount` (`$007628A0`), adding 1, storing it and calling `ShowState`.
 
-Not done: a condition on a breakpoint (a register value, a count), an
-breakpoints
+A breakpoint can have a `condition` and a `skip` (`mcp/src/guard.rs`). The core stops at every hit;
+the driver asks the breakpoint's guard, and if the condition doesn't hold, or the hit is one to let
+by, sends `Run` and the guest goes on without the call that runs it noticing. A condition is `left
+op right`: operands are a register, a number, a function or global of the program (resolved when
+the breakpoint is set), or memory, `[a0+4]`, `[gCount].w` (`.b`, `.w`, `.l`, the default); operators
+`==  !=  <  <=  >  >=` and `&` (all the right's bits set). `skip` counts only the hits the condition
+holds for. Setting the same breakpoint again replaces its guard; `list` and `set` show it. Memory
+that can't be read stops, as does anything else that can't be decided. Checked live: `exec
+ShowState if [gCount] == 3` let two Increment clicks through and stopped on the third; `skip 1`
+let one by. The guard lives in the driver, not the core, so it isn't in a saved state.
+
+Not done: breakpoints
 that survive `load_state` (a restored Mac has the ones in its state; not checked), other CPUs'
 exception frames than the 68040's (the frame is read as SR, PC, and a word: the 68000's group 0
 frames have more before them), and a system error that shows a bomb.
@@ -958,7 +968,8 @@ rest is coverage that can grow as programs need it.
   error that shows a bomb isn't recognised.
 - No exit status or program output, except in a file the program writes and flushes
   ([Getting results out](#getting-results-out)). A file it doesn't flush may not be on the disk.
-- The debugger can write memory and registers, but not breakpoint conditions, and a trace of instructions aren't there. See [The debugger](#the-debugger). Names
+- The debugger reads and writes, traces and has breakpoint conditions, but a condition can't read a
+  variable by its type (only bytes, words and longs). See [The debugger](#the-debugger). Names
   for a program's code are: [Symbols](#symbols).
 
 **Deploy and launch**

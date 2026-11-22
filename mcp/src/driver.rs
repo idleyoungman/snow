@@ -27,6 +27,7 @@ use snow_core::util::mac::{CodeSegments, Menu, MenuBar, Rect, Window, WindowList
 use crate::condition::Condition;
 use crate::deploy::Scratch;
 use crate::diagnosis::diagnose;
+use crate::guard::Guard;
 use crate::keys;
 
 /// Cycles for the guest to see input before the next: the cursor only moves,
@@ -154,6 +155,8 @@ pub struct Driver {
     frames: Arc<Mutex<Option<DisplayBuffer>>>,
     last_frame: Option<Frame>,
     answers: Answers,
+    /// What breakpoints need to be true to stop, for those that have it
+    guards: Vec<(Breakpoint, Guard)>,
     /// The cycle of the last input
     last_input: u64,
     /// The disk the Mac booted from
@@ -224,6 +227,7 @@ impl Driver {
             frames,
             last_frame: None,
             answers: Answers::default(),
+            guards: Vec::new(),
             last_input: 0,
             disk,
             model,
@@ -341,9 +345,17 @@ impl Driver {
         }
         self.pump()?;
         if !self.emu.is_running() {
+            let cause = self.emu.take_last_breakpoint();
+            if cause.as_ref().is_some_and(|bp| !self.guard_stops(bp)) {
+                // The breakpoint's condition doesn't hold, or it is one to let
+                // by: the guest goes on
+                self.cmd.send(EmulatorCommand::Run)?;
+                self.pump()?;
+                return Ok(());
+            }
             let halted = Halted {
                 cycles: self.emu.get_cycles(),
-                cause: self.emu.take_last_breakpoint(),
+                cause,
             };
             self.halted = Some(halted.clone());
             return Err(halted.into());
@@ -650,9 +662,36 @@ impl Driver {
         }
     }
 
+    /// Whether a hit of `breakpoint` stops the CPU: it does unless the
+    /// breakpoint has a condition that doesn't hold, or hits to let by
+    fn guard_stops(&mut self, breakpoint: &Breakpoint) -> bool {
+        let Some(at) = self.guards.iter().position(|(bp, _)| bp == breakpoint) else {
+            return true;
+        };
+        let regs = self.emu.registers();
+        let emu = &mut self.emu;
+        let mut read = |addr: u32, len: usize| -> Option<Vec<u8>> {
+            emu.read_memory(addr, len).into_iter().collect()
+        };
+        self.guards[at].1.stops(&regs, &mut read)
+    }
+
+    /// What the breakpoint needs to be true to stop, if it has that
+    pub fn guard_of(&self, breakpoint: &Breakpoint) -> Option<&Guard> {
+        self.guards
+            .iter()
+            .find(|(bp, _)| bp == breakpoint)
+            .map(|(_, guard)| guard)
+    }
+
     /// Sets a breakpoint, if it isn't set: the emulator's command toggles.
-    /// Returns whether it was set now.
-    pub fn set_breakpoint(&mut self, breakpoint: Breakpoint) -> Result<bool> {
+    /// Returns whether it was set now. `guard` is what it needs to be true to
+    /// stop: it replaces the one it had, so setting it again changes that.
+    pub fn set_breakpoint(&mut self, breakpoint: Breakpoint, guard: Guard) -> Result<bool> {
+        self.guards.retain(|(bp, _)| *bp != breakpoint);
+        if !guard.is_empty() {
+            self.guards.push((breakpoint, guard));
+        }
         if self.emu.breakpoints().contains(&breakpoint) {
             return Ok(false);
         }
@@ -664,6 +703,7 @@ impl Driver {
 
     /// Clears a breakpoint, if it is set. Returns whether it was cleared now.
     pub fn clear_breakpoint(&mut self, breakpoint: Breakpoint) -> Result<bool> {
+        self.guards.retain(|(bp, _)| *bp != breakpoint);
         if !self.emu.breakpoints().contains(&breakpoint) {
             return Ok(false);
         }

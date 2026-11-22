@@ -6,6 +6,7 @@ pub mod deploy;
 pub mod diagnosis;
 pub mod driver;
 pub mod elf;
+pub mod guard;
 pub mod keys;
 pub mod lines;
 pub mod protocol;

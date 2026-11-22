@@ -12,10 +12,12 @@ use crate::condition::Condition;
 use crate::debug;
 use crate::deploy::{self, Hfsutils, STARTUP_ITEMS};
 use crate::driver::{BootConfig, Driver, Halted, StepTo, Timeout, check_not_base};
+use crate::guard::{Condition as BreakCondition, Guard};
 use crate::keys;
 use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
 use crate::summary;
 use crate::symbols::{self, SourceLine, SymbolTable, Symbolize};
+use snow_core::emulator::comm::Breakpoint;
 
 /// The most cycles a call may run the guest for, so that a call returns in
 /// time for the client that waits for it: about 3 minutes of guest time
@@ -552,34 +554,51 @@ impl Server {
         self.refresh_symbols_if_stopped();
         let (d, symbols) = self.debugger()?;
         let regs = d.registers();
-        let describe = |bp: &_| debug::describe_breakpoint_at(bp, symbols);
+        // A breakpoint as the debugger says it, with what it needs to stop
+        fn describe(d: &Driver, symbols: &dyn Symbolize, bp: &Breakpoint) -> String {
+            let text = debug::describe_breakpoint_at(bp, symbols);
+            d.guard_of(bp)
+                .map_or(text.clone(), |guard| format!("{text} ({guard})"))
+        }
         let mut changed = vec![];
         match action {
             "set" => {
+                let condition = opt_str(args, "condition")
+                    .map(|text| BreakCondition::parse(text, &regs, symbols))
+                    .transpose()?;
+                let skip = args
+                    .get("skip")
+                    .map(|v| v.as_u64().context("skip is a number of hits"))
+                    .transpose()?
+                    .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32);
                 for bp in debug::parse_breakpoints(args, &regs, symbols)? {
-                    if d.set_breakpoint(bp)? {
-                        changed.push(describe(&bp));
+                    if d.set_breakpoint(bp, Guard::new(condition.clone(), skip))? {
+                        changed.push(describe(d, symbols, &bp));
                     }
                 }
             }
             "clear" => {
                 for bp in debug::parse_breakpoints(args, &regs, symbols)? {
                     if d.clear_breakpoint(bp)? {
-                        changed.push(describe(&bp));
+                        changed.push(describe(d, symbols, &bp));
                     }
                 }
             }
             "clear_all" => {
                 for bp in d.breakpoints() {
                     if d.clear_breakpoint(bp)? {
-                        changed.push(describe(&bp));
+                        changed.push(describe(d, symbols, &bp));
                     }
                 }
             }
             "list" => (),
             other => bail!("no action {other:?}: set, clear, clear_all or list"),
         }
-        let now: Vec<String> = d.breakpoints().iter().map(describe).collect();
+        let now: Vec<String> = d
+            .breakpoints()
+            .iter()
+            .map(|bp| describe(d, symbols, bp))
+            .collect();
         Ok(ToolResult::text(
             json!({"action": action, "changed": changed, "breakpoints": now}).to_string(),
         ))
@@ -1207,7 +1226,12 @@ fn specs() -> Vec<ToolSpec> {
                 privilege violation; set it after the Mac has booted: the ROM probes with bus errors \
                 while it starts), `trap` (a system call by `trap` name, such as NewWindow, or word, \
                 $A913) and `interrupt` (a `level`, 1-7). Action `set` (the default), `clear`, \
-                `clear_all` or `list`.".into(),
+                `clear_all` or `list`. A `condition` (`left op right`: a register, a number, a \
+                function or global of the program, or memory `[a0+4]` `[gCount].w`, with == != < <= \
+                > >= or & for all bits set: `d0 == 5`, `[gCount] >= 3`) makes it stop only when that \
+                holds, and `skip` lets that many hits by first (those the condition holds for). \
+                Setting a breakpoint again replaces its condition. The guest goes on at the others, \
+                so a call that runs it only stops for a hit that counts.".into(),
             schema: object(
                 &json!({
                     "action": {"type": "string", "description": "set (default), clear, clear_all or list"},
@@ -1216,6 +1240,8 @@ fn specs() -> Vec<ToolSpec> {
                     "exception": {"type": "string", "description": "For exception: a name, or the vector's offset (a number)"},
                     "trap": {"type": "string", "description": "For trap: a name or the word, $A913"},
                     "level": {"type": "integer", "description": "For interrupt: 1 to 7"},
+                    "condition": {"type": "string", "description": "Stop only if this holds: `d0 == 5`, `[gCount] >= 3`, `a0 & $80000000`"},
+                    "skip": {"type": "integer", "description": "Hits to let by before stopping (of those the condition holds for)"},
                 }),
                 &[],
             ),
