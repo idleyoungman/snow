@@ -91,6 +91,23 @@ pub fn read_application(read: impl FnMut(Address) -> Option<u8>) -> Option<Optio
     Guest::new(read)?.application()
 }
 
+/// Whether `address` is in the current application's own code: in its heap
+/// zone, which is where its code is loaded, up to the base of its stack. Not
+/// the System's, which is below it, or the ROM's, which is above. A request for
+/// an event from the System, such as the one `WaitNextEvent` makes of
+/// `GetNextEvent`, is not the application's.
+///
+/// `read` is as for [`read_event_state`]. None if the zone can't be read.
+pub fn in_application_code(
+    read: impl FnMut(Address) -> Option<u8>,
+    address: Address,
+) -> Option<bool> {
+    let mut guest = Guest::new(read)?;
+    let zone = guest.ptr(lowmem::APPL_ZONE)?;
+    let stack = guest.ptr(lowmem::CUR_STACK_BASE)?;
+    Some(zone != 0 && (zone..stack).contains(&address))
+}
+
 /// Reads what the guest has to handle: the events in the queue, and the
 /// windows to update.
 ///
@@ -199,6 +216,25 @@ mod tests {
         assert_eq!(
             state(&mem).unwrap().application.as_deref(),
             Some("Calculator")
+        );
+    }
+
+    #[test]
+    fn application_code_is_between_the_heap_zone_and_the_stack() {
+        let mut mem = memory();
+        put_long(&mut mem, 0x02AA, 0x0070_0000);
+        put_long(&mut mem, 0x0908, 0x0078_0000);
+        let at = |address| in_application_code(|a| mem.get(&a).copied(), address);
+        assert_eq!(at(0x006E_046C), Some(false));
+        assert_eq!(at(0x0070_0000), Some(true));
+        assert_eq!(at(0x0074_6604), Some(true));
+        assert_eq!(at(0x0078_0000), Some(false));
+        assert_eq!(at(0x4080_0000), Some(false));
+        // No zone yet: not the application's
+        put_long(&mut mem, 0x02AA, 0);
+        assert_eq!(
+            in_application_code(|a| mem.get(&a).copied(), 0x0074_6604),
+            Some(false)
         );
     }
 

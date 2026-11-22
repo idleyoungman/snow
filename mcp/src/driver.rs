@@ -14,8 +14,8 @@ use snow_core::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
 use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::emulator::Emulator;
 use snow_core::emulator::comm::{
-    Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent, EmulatorEventReceiver,
-    EmulatorSpeed, EventWaits, GuestRead,
+    ApplicationWaits, Breakpoint, EmulatorCommand, EmulatorCommandSender, EmulatorEvent,
+    EmulatorEventReceiver, EmulatorSpeed, EventWaits, GuestRead,
 };
 use snow_core::emulator::save::load_state_header;
 use snow_core::keymap::{KeyEvent, Keymap};
@@ -148,6 +148,8 @@ pub struct Idle {
     pub after_input: u64,
     /// Requests for events the application has made in all
     pub requests: u64,
+    /// What it did between them: see [`ApplicationWaits`]
+    pub waits: ApplicationWaits,
 }
 
 pub struct Driver {
@@ -508,6 +510,7 @@ impl Driver {
                         application: name.to_string(),
                         after_input: now - self.last_input,
                         requests: waits.applications[name].count,
+                        waits: waits.applications[name],
                     });
                 }
             }

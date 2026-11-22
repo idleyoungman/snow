@@ -25,7 +25,7 @@ mod resource;
 pub mod traps;
 mod window;
 
-pub use events::{EventState, read_application, read_event_state};
+pub use events::{EventState, in_application_code, read_application, read_event_state};
 pub use menu::{Menu, MenuBar, MenuItem, SystemMenu, read_menu_bar};
 pub use resource::{CodeSegment, CodeSegments, read_code_segments};
 pub use window::{
@@ -39,6 +39,12 @@ mod lowmem {
 
     /// The Event Manager's event queue header
     pub const EVENT_QUEUE: Address = 0x014A;
+    /// The start of the current application's heap zone (pointer): its code is
+    /// in the heap
+    pub const APPL_ZONE: Address = 0x02AA;
+    /// The base of the current application's stack (pointer): the top of its
+    /// partition, below its A5 world
+    pub const CUR_STACK_BASE: Address = 0x0908;
     /// The current application's A5 world (pointer): its globals are just
     /// below it
     pub const CURRENT_A5: Address = 0x0904;

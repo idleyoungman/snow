@@ -388,6 +388,9 @@ dispatch! {
         fn cpu_take_last_breakpoint(&mut self) -> Option<Breakpoint> { take_last_breakpoint() }
         fn cpu_set_trap_watch(&mut self, traps: &[Word]) -> () { set_trap_watch(traps) }
         fn cpu_take_trap_hit(&mut self) -> Option<Word> { take_trap_hit() }
+        fn cpu_add_return_watch(&mut self, address: Address) -> () { add_return_watch(address) }
+        fn cpu_clear_return_watch(&mut self) -> () { clear_return_watch() }
+        fn cpu_take_return_hits(&mut self) -> Vec<(Address, Ticks)> { take_return_hits() }
         fn cpu_read_history(&mut self) -> Option<&[HistoryEntry]> { read_history() }
         fn cpu_read_systrap_history(&mut self) -> Option<&[SystrapHistoryEntry]> { read_systrap_history() }
         fn cpu_run_steps(&mut self, steps: u32) -> Result<(u32, bool)> { run_steps(steps) }
@@ -487,6 +490,9 @@ pub struct Emulator {
     event_states: HashMap<Option<String>, crate::util::mac::EventState>,
     /// Reads waiting for an application's next request for an event
     pending_reads: Vec<(String, GuestRead)>,
+    /// The requests for events that haven't returned: the address each
+    /// returns to, and the application that made it
+    pending_returns: HashMap<Address, String>,
     model: MacModel,
     record_input: Option<InputRecording>,
     replay_input: VecDeque<(Ticks, EmulatorCommand)>,
@@ -658,6 +664,7 @@ impl Emulator {
             iie_in_front: false,
             event_waits: None,
             event_states: HashMap::new(),
+            pending_returns: HashMap::new(),
             pending_reads: vec![],
             model,
             record_input: None,
@@ -782,6 +789,7 @@ impl Emulator {
             iie_in_front: false,
             event_waits: None,
             event_states: HashMap::new(),
+            pending_returns: HashMap::new(),
             pending_reads: vec![],
             model,
             record_input: None,
@@ -1250,6 +1258,17 @@ impl Emulator {
         if let Some(trap) = self.config.cpu_take_trap_hit() {
             self.event_wait(trap)?;
         }
+        for (address, cycles) in self.config.cpu_take_return_hits() {
+            if let (Some(waits), Some(application)) = (
+                self.event_waits.as_mut(),
+                self.pending_returns.remove(&address),
+            ) {
+                log::debug!(
+                    "Event request by {application:?} returned to ${address:08X} at cycle {cycles}"
+                );
+                waits.returned(&application, cycles);
+            }
+        }
 
         if self.run && self.config.cpu_get_clr_breakpoint_hit() {
             if let Some(handler) = self.breakpoint_handler.as_mut() {
@@ -1284,7 +1303,48 @@ impl Emulator {
         // as it was at the application's last request is one it ignores.
         let previous = self.event_states.get(&application);
         let idle = state.as_ref().is_some_and(|s| s.is_idle_after(previous));
-        waits.record(application.as_deref(), idle, now);
+        // Where the request returns to, to see when it does: the exception
+        // has stacked the PC, after the trap word or at it
+        let mut outermost = false;
+        let mut return_to = None;
+        if let Some(name) = &application {
+            let regs = config.cpu_regs();
+            let sp = regs.read_a::<u32>(7);
+            let mut read = |addr: Address| config.cpu_inspect_read(addr, false);
+            let long = |read: &mut dyn FnMut(Address) -> Option<u8>, at: Address| -> Option<u32> {
+                let mut value = 0u32;
+                for i in 0..4 {
+                    value = (value << 8) | u32::from(read(at.wrapping_add(i))?);
+                }
+                Some(value)
+            };
+            let word = |read: &mut dyn FnMut(Address) -> Option<u8>, at: Address| -> Option<u16> {
+                Some(u16::from_be_bytes([read(at)?, read(at.wrapping_add(1))?]))
+            };
+            let stacked = long(&mut read, sp.wrapping_add(2));
+            let after = stacked.and_then(|pc| {
+                if word(&mut read, pc.wrapping_sub(2)) == Some(trap) {
+                    Some(pc)
+                } else if word(&mut read, pc) == Some(trap) {
+                    Some(pc.wrapping_add(2))
+                } else {
+                    None
+                }
+            });
+            // Only a request from the application's own code is one to time
+            if let Some(address) = after {
+                let mut read = |addr: Address| config.cpu_inspect_read(addr, false);
+                if crate::util::mac::in_application_code(&mut read, address) == Some(true) {
+                    outermost = true;
+                    return_to = Some((address, name.clone()));
+                }
+            }
+        }
+        waits.record(application.as_deref(), idle, outermost, now);
+        if let Some((address, name)) = return_to {
+            self.config.cpu_add_return_watch(address);
+            self.pending_returns.insert(address, name);
+        }
         match state {
             Some(state) => self.event_states.insert(application.clone(), state),
             None => self.event_states.remove(&application),
@@ -1801,6 +1861,8 @@ impl Tickable for Emulator {
                         let traps: &[Word] = if enable { &EVENT_WAIT_TRAPS } else { &[] };
                         self.config.cpu_set_trap_watch(traps);
                         self.event_waits = enable.then(EventWaits::default);
+                        self.config.cpu_clear_return_watch();
+                        self.pending_returns.clear();
                         self.event_states.clear();
                         self.pending_reads.clear();
                     }

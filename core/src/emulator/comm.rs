@@ -346,12 +346,41 @@ pub struct ApplicationWaits {
     pub idle_since: Option<crate::tickable::Ticks>,
     /// The cycle of the last request
     pub last_request: Option<crate::tickable::Ticks>,
+    /// The cycle of the last request the application itself made, which the
+    /// time inside and between requests is counted from
+    pub requested: Option<crate::tickable::Ticks>,
+    /// Whether that request is still inside the Event Manager: the application
+    /// is waiting for an event, or other processes run
+    pub in_request: bool,
+    /// The cycle at which the last request returned to the application, if it
+    /// has, and it is seen to
+    pub returned: Option<crate::tickable::Ticks>,
+    /// Cycles spent inside requests that have returned: waiting for an event,
+    /// while other processes run
+    pub waiting: u64,
+    /// Cycles between a request's return and the next request: the
+    /// application's own work, with its Toolbox calls
+    pub working: u64,
+    /// The work before the last request, if it followed a request that returned
+    pub last_work: Option<crate::tickable::Ticks>,
+    /// The most work between two requests since the application last found
+    /// something to handle, or since tracking started
+    pub longest_work: crate::tickable::Ticks,
 }
 
 impl EventWaits {
     /// Notes a request at cycle `now` by `application`, which found nothing to
-    /// handle if `idle`
-    pub fn record(&mut self, application: Option<&str>, idle: bool, now: crate::tickable::Ticks) {
+    /// handle if `idle`. `outermost` is whether the application itself made it,
+    /// from its own code, and not the System in the course of another request
+    /// (`WaitNextEvent` calls `GetNextEvent`): only those count the time inside
+    /// requests and between them.
+    pub fn record(
+        &mut self,
+        application: Option<&str>,
+        idle: bool,
+        outermost: bool,
+        now: crate::tickable::Ticks,
+    ) {
         self.count += 1;
         let Some(name) = application else {
             return;
@@ -360,10 +389,35 @@ impl EventWaits {
         let waits = self.applications.entry(name.to_owned()).or_default();
         waits.count += 1;
         waits.last_request = Some(now);
+        if outermost {
+            waits.requested = Some(now);
+            waits.in_request = true;
+            waits.last_work = waits
+                .returned
+                .take()
+                .map(|returned| now.saturating_sub(returned));
+            if let Some(work) = waits.last_work {
+                waits.working += work;
+                waits.longest_work = waits.longest_work.max(work);
+            }
+        }
         if idle {
             waits.idle_since.get_or_insert(now);
         } else {
             waits.idle_since = None;
+            waits.longest_work = 0;
+        }
+    }
+
+    /// Notes that the last request by `application` returned to it at cycle
+    /// `now`
+    pub fn returned(&mut self, application: &str, now: crate::tickable::Ticks) {
+        if let Some(waits) = self.applications.get_mut(application) {
+            if let (true, Some(request)) = (waits.in_request, waits.requested) {
+                waits.in_request = false;
+                waits.returned = Some(now);
+                waits.waiting += now.saturating_sub(request);
+            }
         }
     }
 
@@ -383,6 +437,21 @@ impl EventWaits {
 }
 
 impl ApplicationWaits {
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            idle_since: None,
+            last_request: None,
+            requested: None,
+            in_request: false,
+            returned: None,
+            waiting: 0,
+            working: 0,
+            last_work: None,
+            longest_work: 0,
+        }
+    }
+
     /// Whether, at cycle `now`, the application has been waiting for input for
     /// at least `settle` cycles since cycle `since` (such as that of the last
     /// input), with a request in the last `settle` cycles.
@@ -415,7 +484,59 @@ mod event_waits_tests {
             count: 1,
             idle_since,
             last_request,
+            ..ApplicationWaits::new()
         }
+    }
+
+    #[test]
+    fn work_is_the_time_between_a_return_and_the_next_request() {
+        let mut w = EventWaits::default();
+        // Asks at 100, returns at 400: 300 cycles inside the request
+        w.record(Some("App"), true, true, 100);
+        assert!(w.applications["App"].in_request);
+        w.returned("App", 400);
+        let a = w.applications["App"];
+        assert_eq!((a.waiting, a.working, a.last_work), (300, 0, None));
+        assert!(!a.in_request);
+        // Works for 50, asks again at 450, returns at 460
+        w.record(Some("App"), true, true, 450);
+        w.returned("App", 460);
+        let a = w.applications["App"];
+        assert_eq!((a.waiting, a.working, a.last_work), (310, 50, Some(50)));
+        assert_eq!(a.longest_work, 50);
+        // A longer stretch of work, then a request that has something to handle,
+        // which starts the longest again
+        w.record(Some("App"), true, true, 560);
+        assert_eq!(w.applications["App"].longest_work, 100);
+        w.returned("App", 570);
+        w.record(Some("App"), false, true, 600);
+        assert_eq!(w.applications["App"].longest_work, 0);
+        assert_eq!(w.applications["App"].working, 50 + 100 + 30);
+    }
+
+    #[test]
+    fn a_request_the_system_makes_inside_one_is_not_counted() {
+        let mut w = EventWaits::default();
+        // WaitNextEvent at 100 calls GetNextEvent at 110, which returns at 130;
+        // the application's request returns at 500, and it asks again at 520
+        w.record(Some("App"), true, true, 100);
+        w.record(Some("App"), true, false, 110);
+        assert_eq!(w.applications["App"].count, 2);
+        w.returned("App", 500);
+        w.record(Some("App"), true, true, 520);
+        let a = w.applications["App"];
+        assert_eq!((a.waiting, a.working, a.last_work), (400, 20, Some(20)));
+    }
+
+    #[test]
+    fn a_return_nobody_asked_for_is_ignored() {
+        let mut w = EventWaits::default();
+        w.returned("App", 10);
+        w.record(Some("App"), true, true, 100);
+        w.returned("App", 200);
+        // The same return seen again is not a second one
+        w.returned("App", 900);
+        assert_eq!(w.applications["App"].waiting, 100);
     }
 
     #[test]
@@ -443,11 +564,11 @@ mod event_waits_tests {
     #[test]
     fn applications_are_kept_apart() {
         let mut w = EventWaits::default();
-        w.record(Some("Finder"), true, 100);
+        w.record(Some("Finder"), true, true, 100);
         // The application in front is busy, as while it launches; the Finder
         // keeps asking in the background
-        w.record(Some("Calc"), false, 150);
-        w.record(Some("Finder"), true, 300);
+        w.record(Some("Calc"), false, true, 150);
+        w.record(Some("Finder"), true, true, 300);
         assert!(w.is_idle("Finder", 400, 0, 200));
         assert!(!w.is_idle("Calc", 400, 0, 200));
         assert!(!w.is_idle("Other", 400, 0, 200));
@@ -458,7 +579,7 @@ mod event_waits_tests {
     #[test]
     fn a_request_by_no_named_application() {
         let mut w = EventWaits::default();
-        w.record(None, true, 100);
+        w.record(None, true, true, 100);
         assert_eq!(w.count, 1);
         assert!(w.applications.is_empty());
         assert_eq!(w.last_application, None);

@@ -10,6 +10,9 @@
 //! - it asked, and then stopped, and another process is current: it quit or
 //!   crashed (System 7 ends an application that causes an error, and the
 //!   Finder says so in an alert);
+//! - it stopped asking, is still current, and is inside a request that hasn't
+//!   returned: it is asleep, waiting for an event with a sleep longer than the
+//!   `settle` it was given;
 //! - it stopped asking and is still current: hung, or busy without asking, as
 //!   a program that polls the mouse is;
 //! - it keeps asking, and each request finds something to handle.
@@ -32,10 +35,18 @@ pub enum Diagnosis {
     /// Its last request was `silent` cycles ago, and `current` is the current
     /// process
     Gone { silent: Ticks, current: String },
+    /// Its last request was `silent` cycles ago, it is still current, and that
+    /// request has not returned to it: it is asleep in the Event Manager
+    Asleep { silent: Ticks },
     /// Its last request was `silent` cycles ago, and it is still current
     Silent { silent: Ticks },
-    /// Its last request was `ago` cycles ago, and it is asking
-    Asking { ago: Ticks },
+    /// Its last request was `ago` cycles ago, and it is asking. It did `worked`
+    /// cycles of its own work between requests, and spent `waited` inside them.
+    Asking {
+        ago: Ticks,
+        worked: u64,
+        waited: u64,
+    },
 }
 
 /// Why `application` isn't idle at cycle `now`. `current` is the name of the
@@ -46,10 +57,10 @@ pub fn diagnose(
     waits: &EventWaits,
     now: Ticks,
 ) -> Diagnosis {
-    let Some(last) = waits
+    let Some((last, own)) = waits
         .applications
         .get(application)
-        .and_then(|w| w.last_request)
+        .and_then(|w| Some((w.last_request?, w)))
     else {
         return if current == Some(application) {
             Diagnosis::NeverAskedRunning
@@ -59,13 +70,18 @@ pub fn diagnose(
     };
     let ago = now.saturating_sub(last);
     if ago <= SILENT {
-        return Diagnosis::Asking { ago };
+        return Diagnosis::Asking {
+            ago,
+            worked: own.working,
+            waited: own.waiting,
+        };
     }
     match current {
         Some(current) if current != application => Diagnosis::Gone {
             silent: ago,
             current: current.to_owned(),
         },
+        _ if own.in_request => Diagnosis::Asleep { silent: ago },
         _ => Diagnosis::Silent { silent: ago },
     }
 }
@@ -86,13 +102,24 @@ impl Diagnosis {
                 "{application} is no longer running: it last asked for an event {silent} \
                  cycles ago and {current} is the current process, so it quit or crashed"
             ),
+            Self::Asleep { silent } => format!(
+                "{application} is waiting inside a request for an event, which has not returned \
+                 for {silent} cycles: it is asleep, with a sleep longer than `settle`, so settle \
+                 for longer, or give it input"
+            ),
             Self::Silent { silent } => format!(
                 "{application} has not asked for an event for {silent} cycles: it is hung, \
                  or busy without asking (a program that polls the mouse is)"
             ),
-            Self::Asking { ago } => format!(
+            Self::Asking {
+                ago,
+                worked,
+                waited,
+            } => format!(
                 "{application} is asking for events (the last {ago} cycles ago), but has not \
-                 stayed idle: each request finds an event or an update to handle"
+                 stayed idle: each request finds an event or an update to handle. Between \
+                 requests it did {worked} cycles of its own work, and it waited {waited} inside \
+                 them"
             ),
         }
     }
@@ -111,6 +138,7 @@ mod tests {
                 count: 3,
                 idle_since: None,
                 last_request,
+                ..ApplicationWaits::new()
             },
         );
         waits
@@ -181,16 +209,46 @@ mod tests {
     }
 
     #[test]
+    fn asleep_inside_a_request() {
+        let mut asleep = waits("LoopTest", Some(0));
+        asleep.applications.get_mut("LoopTest").unwrap().in_request = true;
+        // Still current, and the request hasn't returned
+        assert_eq!(
+            diagnose("LoopTest", Some("LoopTest"), &asleep, SILENT + 1),
+            Diagnosis::Asleep { silent: SILENT + 1 }
+        );
+        // Another process current: it is gone, not asleep
+        assert!(matches!(
+            diagnose("LoopTest", Some("Finder"), &asleep, SILENT + 1),
+            Diagnosis::Gone { .. }
+        ));
+        // A request that returned and was not followed by another: silent
+        let returned = waits("LoopTest", Some(0));
+        assert!(matches!(
+            diagnose("LoopTest", Some("LoopTest"), &returned, SILENT + 1),
+            Diagnosis::Silent { .. }
+        ));
+    }
+
+    #[test]
     fn still_asking() {
         let w = waits("Launcher", Some(1_000));
         assert_eq!(
             diagnose("Launcher", Some("Launcher"), &w, 1_000 + SILENT),
-            Diagnosis::Asking { ago: SILENT }
+            Diagnosis::Asking {
+                ago: SILENT,
+                worked: 0,
+                waited: 0
+            }
         );
         // Not current, but asking: a background process that doesn't settle
         assert_eq!(
             diagnose("Launcher", Some("Finder"), &w, 1_000 + SILENT),
-            Diagnosis::Asking { ago: SILENT }
+            Diagnosis::Asking {
+                ago: SILENT,
+                worked: 0,
+                waited: 0
+            }
         );
         assert_eq!(
             diagnose("Launcher", Some("Launcher"), &w, 2_000 + SILENT),
@@ -214,6 +272,14 @@ mod tests {
             .contains("quit or crashed")
         );
         assert!(msg(Diagnosis::Silent { silent: 5 }).contains("hung"));
-        assert!(msg(Diagnosis::Asking { ago: 5 }).contains("asking"));
+        assert!(
+            msg(Diagnosis::Asking {
+                ago: 5,
+                worked: 7,
+                waited: 9
+            })
+            .contains("did 7 cycles of its own work")
+        );
+        assert!(msg(Diagnosis::Asleep { silent: 5 }).contains("asleep"));
     }
 }

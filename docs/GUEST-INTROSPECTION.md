@@ -839,8 +839,9 @@ application's requests for events (`EventWaits`) and which process is current, i
 | never asked for an event, and is the current process | it is running but never asks (a program that polls the mouse doesn't) |
 | never asked for an event, and isn't current | it didn't start, or failed before its event loop |
 | asked, then stopped for more than 50M cycles (2 s of guest time), and another process is current | it is no longer running: it quit or crashed |
+| stopped asking, is still current, and its last request has not returned to it | asleep inside the request, with a sleep longer than `settle`: settle for longer |
 | stopped asking and is still current | hung, or busy without asking (a program that polls the mouse is) |
-| is still asking, and has not stayed idle | each request finds an event or an update to handle |
+| is still asking, and has not stayed idle | each request finds an event or an update to handle, and how much work it did between requests, and how long it waited inside them |
 
 `state` then follows, with the windows. After a crash that is the Finder's alert, whose text now
 reads in full. The Dialog Manager draws `^0` to `^3` in static text from the strings `ParamText`
@@ -857,6 +858,41 @@ its update events were fixed; it isn't covered live, only by the unit tests.
 This is said only when a wait times out. To stop at the moment a program crashes, with the faulting
 instruction, set `breakpoint` `crash` ([The debugger](#the-debugger)): without it, `run` goes on,
 and a crash between two calls is found at the next `wait_idle` or `state`.
+
+### Work between requests
+
+The core now measures what an application does between its requests for events
+(`ApplicationWaits`): `waiting`, the cycles inside requests, which is time it was asleep and other
+processes ran; `working`, the cycles from a request's return to the next request, which is its own
+code and its Toolbox calls; `last_work` and `longest_work` (the longest stretch since it last
+found something to handle); and `in_request`, whether the last request has not returned. `wait_idle`
+reports `working`, `longest_work` and `waiting` when it succeeds, and a timeout says them for an
+application that keeps asking.
+
+How it is seen: the CPU has a return watch (`CpuM68k::add_return_watch`) that ends a step batch when
+the PC reaches an address, once. At a request, the address the A-line exception stacked, after the
+trap word or at it (the word before or at it is the trap), is where the request returns to, and the
+cycle of the return is taken when the PC gets there.
+
+What it showed, and what went wrong the first time:
+- **`WaitNextEvent` calls `GetNextEvent`.** Each request is two traps, `$A860` from the application
+  and `$A970` 200 cycles later from the System, and the inner one returns 20k cycles after, to
+  System code, while the outer returns to the application about 2M cycles later. Counting both made
+  the application look busy for 2M cycles between every pair of requests. Only a request made from
+  the application's own code, whose return address is between `ApplZone` (`$2AA`) and
+  `CurStackBase` (`$908`), is timed; the others still count as requests.
+- **LoopTest:** about 380k cycles of work to start, then each Increment click about 2.5M cycles (the
+  control tracking and the window title), and otherwise it spends its time in `WaitNextEvent`: a
+  request returns about every 2M cycles, and the next one comes about 100 cycles after.
+- **A modal dialog has no requests of its own.** Inside `ModalDialog` the application makes no
+  request from its code, only the Dialog Manager's, so the time looks like work until the dialog
+  ends.
+
+What it is not used for: `is_idle` still says an application is idle by its recent requests finding
+nothing, for `settle` cycles. Reading `in_request` as asleep would make an application that sleeps
+longer than `settle` idle, and would have a program that crashes inside a request read as idle for as
+long as its return is never seen. A bounded version of that, with the process list, is the next
+step; for now a timeout says that it is asleep.
 
 ## Getting results out
 
@@ -1008,8 +1044,9 @@ rest is coverage that can grow as programs need it.
 - A program that polls `Button()` or the keyboard, as `Raytracer` does, never asks for an event,
   so `wait_idle` can't work. `deploy` reports it as running (`idle: false`), and the agent then uses
   `run` and `screenshot` or `state`.
-- Work between requests isn't measured, so settle times are tuned by hand (2M cycles after input,
-  20M after boot).
+- Work between requests is measured ([Work between requests](#work-between-requests)) but not yet
+  used to decide idleness, so settle times are still tuned by hand (2M cycles after input, 20M after
+  boot), and an application whose sleep in `WaitNextEvent` is longer than `settle` is not seen as idle.
 
 **Failures and results**
 - A crash is recognised when a wait times out ([Why a wait times out](#why-a-wait-times-out)), and,
@@ -1065,9 +1102,9 @@ rest is coverage that can grow as programs need it.
 
 In rough order:
 
-1. **Measure work between requests.** Counting the cycles from a request's return to the next
-   request would tell an idle application from one doing work between requests, without tuning
-   a settle time.
+1. **Use the work between requests to decide idleness,** so that an application asleep inside a
+   long `WaitNextEvent` reads as idle, safely: that needs to know the application is still a process
+   (the process list), so that a crash inside a request doesn't read as idle.
 2. **More tools for the control surface.** `snow-drive` could
    become a thin command-line client of the crate's `Driver`.
 3. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.

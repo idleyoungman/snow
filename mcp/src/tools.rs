@@ -957,8 +957,15 @@ impl Server {
         let d = self.driver()?;
         match d.until_idle(settle, budget, application) {
             Ok(idle) => Ok(ToolResult::text(format!(
-                "{} idle: {} cycles since the last input, {} requests for events",
-                idle.application, idle.after_input, idle.requests
+                "{} idle: {} cycles since the last input, {} requests for events; between them it \
+                 worked {} cycles (the longest stretch since it last had something to handle: {}) \
+                 and waited {}",
+                idle.application,
+                idle.after_input,
+                idle.requests,
+                idle.waits.working,
+                idle.waits.longest_work,
+                idle.waits.waiting
             ))),
             Err(e) if e.downcast_ref::<Timeout>().is_some() => {
                 // What it is doing instead is the most useful thing to say

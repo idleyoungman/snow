@@ -563,6 +563,16 @@ where
     #[serde(skip)]
     trap_hit: Option<Word>,
 
+    /// Addresses that end a run of steps when the PC gets to one, once each:
+    /// where a routine that was called will return to
+    #[serde(skip)]
+    return_watch: Vec<Address>,
+
+    /// The watched addresses the PC has reached since the last call of
+    /// [`Self::take_return_hits`], with the cycle
+    #[serde(skip)]
+    return_hits: Vec<(Address, Ticks)>,
+
     /// PMMU address translation caches
     /// The index is either PMMU_ATC_URP or PMMU_ATC_SRP, depending on which root
     /// pointer is used in the translation.
@@ -717,6 +727,8 @@ where
             systrap_history_enabled: false,
             trap_watch: vec![],
             trap_hit: None,
+            return_watch: vec![],
+            return_hits: vec![],
             pmmu_atc: Default::default(),
             pmmu_atc_generation: atc_generation_default(),
             atc040: Default::default(),
@@ -850,6 +862,27 @@ where
     pub fn set_trap_watch(&mut self, traps: &[Word]) {
         self.trap_watch = traps.iter().map(|&t| Self::trap_watch_key(t)).collect();
         self.trap_hit = None;
+    }
+
+    /// Watches for the PC to reach `address`, the return address of a call: the
+    /// run of steps ends when it does, and the cycle is in
+    /// [`Self::take_return_hits`]. It is watched for once.
+    pub fn add_return_watch(&mut self, address: Address) {
+        if !self.return_watch.contains(&address) {
+            self.return_watch.push(address);
+        }
+    }
+
+    /// Stops all the watching for returns
+    pub fn clear_return_watch(&mut self) {
+        self.return_watch.clear();
+        self.return_hits.clear();
+    }
+
+    /// The watched addresses the PC has reached since the last call, with the
+    /// cycle each was reached at
+    pub fn take_return_hits(&mut self) -> Vec<(Address, Ticks)> {
+        std::mem::take(&mut self.return_hits)
     }
 
     /// The watched trap that executed since the last call, if any
@@ -1042,7 +1075,17 @@ where
         for done in 1..=steps {
             self.step()?;
             let reset = self.bus.take_reset_request();
+            let mut returned = false;
+            if !self.return_watch.is_empty() {
+                let pc = self.regs.pc;
+                if let Some(at) = self.return_watch.iter().position(|&a| a == pc) {
+                    self.return_watch.swap_remove(at);
+                    self.return_hits.push((pc, self.cycles));
+                    returned = true;
+                }
+            }
             if reset
+                || returned
                 || self.breakpoint_hit.peek()
                 || self.trap_hit.is_some()
                 || self.bus.localtalk_poll_needed()
