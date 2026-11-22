@@ -1304,6 +1304,9 @@ impl Emulator {
                 EmulatorEvent::WindowList(crate::util::mac::read_window_list(read))
             }
             GuestRead::MenuBar => EmulatorEvent::MenuBar(crate::util::mac::read_menu_bar(read)),
+            GuestRead::CodeSegments => {
+                EmulatorEvent::CodeSegments(crate::util::mac::read_code_segments(read))
+            }
         };
         self.event_sender.send(event)?;
         Ok(())
@@ -1770,6 +1773,9 @@ impl Tickable for Emulator {
                     }
                     EmulatorCommand::ReadMenuBar => {
                         self.send_guest_read(GuestRead::MenuBar)?;
+                    }
+                    EmulatorCommand::ReadCodeSegments => {
+                        self.send_guest_read(GuestRead::CodeSegments)?;
                     }
                     EmulatorCommand::CancelPendingReads => self.pending_reads.clear(),
                     EmulatorCommand::ReadAtNextRequest { application, what } => {

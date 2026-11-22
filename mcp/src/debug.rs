@@ -11,6 +11,8 @@ use snow_core::cpu_m68k::regs::RegisterFile;
 use snow_core::emulator::comm::{Breakpoint, BusBreakpoint};
 use snow_core::util::mac::traps::{TRAPS, trap_name, vector_name};
 
+use crate::symbols::Symbolize;
+
 /// Exceptions by name: the offset of their vector in the vector table
 const EXCEPTIONS: [(&str, u32); 11] = [
     ("bus_error", 0x08),
@@ -41,9 +43,10 @@ const CRASHES: [&str; 7] = [
 // ---- Addresses
 
 /// An address: `$40A1B2` or `0x40A1B2` in hex, or decimal, or a register
-/// (`pc`, `sp`, `a0` to `a7`, `d0` to `d7`, `usp`, `isp`, `vbr`), with an
-/// offset added or taken off: `a7+4`, `pc-$10`.
-pub fn parse_address(text: &str, regs: &RegisterFile) -> Result<u32> {
+/// (`pc`, `sp`, `a0` to `a7`, `d0` to `d7`, `usp`, `isp`, `vbr`), or the name of
+/// a function of the program, with an offset added or taken off: `a7+4`,
+/// `pc-$10`, `DoMenu+$20`.
+pub fn parse_address(text: &str, regs: &RegisterFile, syms: &dyn Symbolize) -> Result<u32> {
     let text = text.trim();
     // The first term ends at the first + or - that isn't its first character
     let split = text
@@ -52,11 +55,11 @@ pub fn parse_address(text: &str, regs: &RegisterFile) -> Result<u32> {
         .find(|&(_, c)| c == '+' || c == '-')
         .map_or(text.len(), |(i, _)| i);
     let (base, offset) = text.split_at(split);
-    let base = number_or_register(base.trim(), regs)?;
+    let base = number_or_register(base.trim(), regs, syms)?;
     if offset.is_empty() {
         return Ok(base);
     }
-    let amount = number_or_register(offset[1..].trim(), regs)?;
+    let amount = number_or_register(offset[1..].trim(), regs, syms)?;
     Ok(if offset.starts_with('+') {
         base.wrapping_add(amount)
     } else {
@@ -64,7 +67,7 @@ pub fn parse_address(text: &str, regs: &RegisterFile) -> Result<u32> {
     })
 }
 
-fn number_or_register(term: &str, regs: &RegisterFile) -> Result<u32> {
+fn number_or_register(term: &str, regs: &RegisterFile, syms: &dyn Symbolize) -> Result<u32> {
     let lower = term.to_ascii_lowercase();
     if let Some(hex) = lower.strip_prefix('$').or_else(|| lower.strip_prefix("0x")) {
         return u32::from_str_radix(hex, 16)
@@ -88,9 +91,15 @@ fn number_or_register(term: &str, regs: &RegisterFile) -> Result<u32> {
         _ => match (register('a', 8), register('d', 8)) {
             (Some(n), _) => regs.read_a::<u32>(n),
             (_, Some(n)) => regs.d[n],
-            _ => bail!(
-                "{term:?} isn't an address: $hex, 0xhex or decimal, or pc, sp, usp, isp, vbr, a0 to a7, d0 to d7"
-            ),
+            // A name that isn't a register is a function, if the program's
+            // symbols have it
+            _ => syms.address_of(term).with_context(|| {
+                format!(
+                    "{term:?} isn't an address: $hex, 0xhex or decimal, a register (pc, sp, usp, \
+                     isp, vbr, a0 to a7, d0 to d7), or a function of the program (symbols, if it \
+                     is loaded and in memory)"
+                )
+            })?,
         },
     })
 }
@@ -99,7 +108,11 @@ fn number_or_register(term: &str, regs: &RegisterFile) -> Result<u32> {
 
 /// What a `breakpoint` call asks to set or clear, as breakpoints. `crash` is
 /// the exceptions of [`CRASHES`] together.
-pub fn parse_breakpoints(args: &Value, regs: &RegisterFile) -> Result<Vec<Breakpoint>> {
+pub fn parse_breakpoints(
+    args: &Value,
+    regs: &RegisterFile,
+    syms: &dyn Symbolize,
+) -> Result<Vec<Breakpoint>> {
     let kind = args.get("kind").and_then(Value::as_str).context(
         "kind is required: exec, read, write, access, exception, crash, trap or interrupt",
     )?;
@@ -109,6 +122,7 @@ pub fn parse_breakpoints(args: &Value, regs: &RegisterFile) -> Result<Vec<Breakp
                 .and_then(Value::as_str)
                 .context("address is required for this kind")?,
             regs,
+            syms,
         )
     };
     Ok(match kind {
@@ -209,6 +223,19 @@ pub fn describe_breakpoint(bp: &Breakpoint) -> String {
     }
 }
 
+/// A breakpoint in words, with the function an address is in
+pub fn describe_breakpoint_at(bp: &Breakpoint, syms: &dyn Symbolize) -> String {
+    let address = match bp {
+        Breakpoint::Execution(a) | Breakpoint::Bus(_, a) => Some(*a),
+        _ => None,
+    };
+    format!(
+        "{}{}",
+        describe_breakpoint(bp),
+        address.map_or_else(String::new, |a| place(syms, a))
+    )
+}
+
 // ---- Registers
 
 fn hex(v: u32) -> String {
@@ -217,9 +244,12 @@ fn hex(v: u32) -> String {
 
 /// The registers, as JSON: A7 is the stack pointer in use, and the stack
 /// pointers not in use are kept as they are
-pub fn format_registers(regs: &RegisterFile) -> Value {
+pub fn format_registers(regs: &RegisterFile, syms: &dyn Symbolize) -> Value {
     let mut o = Map::new();
     o.insert("pc".into(), json!(hex(regs.pc)));
+    if let Some(name) = syms.name_of(regs.pc) {
+        o.insert("pc_in".into(), json!(name));
+    }
     let sr = regs.sr;
     o.insert("sr".into(), json!(format!("${:04X}", sr.sr())));
     // Upper case: set
@@ -260,6 +290,13 @@ pub fn format_registers(regs: &RegisterFile) -> Value {
 
 // ---- Memory and instructions
 
+/// ` <DoMenu+0x1E>` after an address that is in a function of the program, or
+/// nothing
+pub fn place(syms: &dyn Symbolize, address: u32) -> String {
+    syms.name_of(address)
+        .map_or_else(String::new, |name| format!(" <{name}>"))
+}
+
 /// Bytes as a hex dump, 16 to a line, `??` for what can't be read
 pub fn hex_dump(addr: u32, bytes: &[Option<u8>]) -> String {
     let mut out = String::new();
@@ -285,7 +322,12 @@ pub fn hex_dump(addr: u32, bytes: &[Option<u8>]) -> String {
 /// `count` instructions from `addr`, one to a line, with the system call an
 /// A-line trap makes. `bytes` is what is read from `addr` on: it ends where
 /// the memory does.
-pub fn disassemble(addr: u32, bytes: &[Option<u8>], count: usize) -> Vec<String> {
+pub fn disassemble(
+    addr: u32,
+    bytes: &[Option<u8>],
+    count: usize,
+    syms: &dyn Symbolize,
+) -> Vec<String> {
     let mut readable = bytes.iter().map_while(|b| *b);
     Disassembler::from(&mut readable, addr)
         .take(count)
@@ -296,8 +338,9 @@ pub fn disassemble(addr: u32, bytes: &[Option<u8>], count: usize) -> Vec<String>
                 None
             };
             format!(
-                "${:08X}  {:<16} {}{}",
+                "${:08X}{}  {:<16} {}{}",
                 entry.addr,
+                place(syms, entry.addr),
                 entry.raw_as_string(),
                 entry.str,
                 call.unwrap_or_default()
@@ -315,15 +358,15 @@ pub fn stop_report(
     cause: Option<&Breakpoint>,
     cycles: u64,
     regs: &RegisterFile,
+    syms: &dyn Symbolize,
     mut read: impl FnMut(u32, usize) -> Vec<Option<u8>>,
 ) -> String {
     let mut out = String::new();
-    let why = cause.map_or(
-        "stopped on request, or by a step".to_string(),
-        describe_breakpoint,
-    );
+    let why = cause.map_or("stopped on request, or by a step".to_string(), |bp| {
+        describe_breakpoint_at(bp, syms)
+    });
     out.push_str(&format!("the CPU stopped at cycle {cycles}: {why}\n"));
-    out.push_str(&format!("PC={}\n", hex(regs.pc)));
+    out.push_str(&format!("PC={}{}\n", hex(regs.pc), place(syms, regs.pc)));
 
     // An exception pushes SR and a PC, and after them a word with the vector
     // offset (and a format, on the 68020 and later). The PC is that of the
@@ -342,18 +385,19 @@ pub fn stop_report(
             let sr = u16::from_be_bytes([b[0], b[1]]);
             let pc = u32::from_be_bytes([b[2], b[3], b[4], b[5]]);
             out.push_str(&format!(
-                "{how} {} (SR=${sr:04X}); PC is the system's handler\n",
-                hex(pc)
+                "{how} {}{} (SR=${sr:04X}); PC is the system's handler\n",
+                hex(pc),
+                place(syms, pc)
             ));
             let code = read(pc, 30);
-            for line in disassemble(pc, &code, 3) {
+            for line in disassemble(pc, &code, 3, syms) {
                 out.push_str(&format!("  {line}\n"));
             }
         }
     } else {
         let code = read(regs.pc, 24);
         out.push_str("next:\n");
-        for line in disassemble(regs.pc, &code, 3) {
+        for line in disassemble(regs.pc, &code, 3, syms) {
             out.push_str(&format!("  {line}\n"));
         }
     }
@@ -361,7 +405,7 @@ pub fn stop_report(
     let sp = regs.read_a::<u32>(7);
     out.push_str(&format!("stack at SP={}:\n", hex(sp)));
     out.push_str(&hex_dump(sp, &read(sp, 32)));
-    out.push_str(&format!("{}\n", format_registers(regs)));
+    out.push_str(&format!("{}\n", format_registers(regs, syms)));
     out
 }
 
@@ -379,7 +423,7 @@ mod tests {
     }
 
     fn address(text: &str) -> Result<u32> {
-        parse_address(text, &regs())
+        parse_address(text, &regs(), &())
     }
 
     #[test]
@@ -411,7 +455,7 @@ mod tests {
     }
 
     fn breakpoints(args: Value) -> Result<Vec<Breakpoint>> {
-        parse_breakpoints(&args, &regs())
+        parse_breakpoints(&args, &regs(), &())
     }
 
     #[test]
@@ -514,7 +558,7 @@ mod tests {
         r.isp = 0x0001_0000;
         r.sr.set_z(true);
         r.sr.set_c(true);
-        let v = format_registers(&r);
+        let v = format_registers(&r, &());
         assert_eq!(v["pc"], "$00402A10");
         assert_eq!(v["mode"], "supervisor");
         assert_eq!(v["flags"], "xnZvC");
@@ -523,7 +567,7 @@ mod tests {
         // A7 is the supervisor stack pointer while in supervisor mode
         assert_eq!(v["a"][7], "$00010000");
         r.sr.set_supervisor(false);
-        assert_eq!(format_registers(&r)["a"][7], "$00FF0000");
+        assert_eq!(format_registers(&r, &())["a"][7], "$00FF0000");
     }
 
     #[test]
@@ -555,7 +599,7 @@ mod tests {
 
     #[test]
     fn instructions_with_the_system_call_a_trap_makes() {
-        let lines = disassemble(0x1000, &bytes(&CODE), 5);
+        let lines = disassemble(0x1000, &bytes(&CODE), 5, &());
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[0].starts_with("$00001000  4E71"), "{}", lines[0]);
         assert!(lines[0].contains("NOP"), "{}", lines[0]);
@@ -568,9 +612,9 @@ mod tests {
     fn instructions_stop_where_memory_does() {
         let mut mem = bytes(&CODE);
         mem.insert(2, None);
-        assert_eq!(disassemble(0, &mem, 5).len(), 1);
-        assert_eq!(disassemble(0, &[], 5).len(), 0);
-        assert_eq!(disassemble(0, &bytes(&CODE), 2).len(), 2);
+        assert_eq!(disassemble(0, &mem, 5, &()).len(), 1);
+        assert_eq!(disassemble(0, &[], 5, &()).len(), 0);
+        assert_eq!(disassemble(0, &bytes(&CODE), 2, &()).len(), 2);
     }
 
     /// Memory for a report: the exception frame of a bus error at $402A00,
@@ -597,7 +641,13 @@ mod tests {
         r.pc = 0x0000_F000;
         r.sr.set_supervisor(true);
         r.isp = 0x1000;
-        let report = stop_report(Some(&Breakpoint::ExceptionVector(0x08)), 12345, &r, read);
+        let report = stop_report(
+            Some(&Breakpoint::ExceptionVector(0x08)),
+            12345,
+            &r,
+            &(),
+            read,
+        );
         assert!(
             report.contains("cycle 12345: exception Bus Error"),
             "{report}"
@@ -613,11 +663,11 @@ mod tests {
     fn a_stop_that_is_not_an_exception_says_what_is_next() {
         let mut r = regs();
         r.pc = 0x0040_2A00;
-        let report = stop_report(Some(&Breakpoint::Execution(0x0040_2A00)), 7, &r, read);
+        let report = stop_report(Some(&Breakpoint::Execution(0x0040_2A00)), 7, &r, &(), read);
         assert!(report.contains("exec $00402A00"), "{report}");
         assert!(report.contains("next:"), "{report}");
         assert!(report.contains("$00402A00  4E71"), "{report}");
-        let on_request = stop_report(None, 7, &r, read);
+        let on_request = stop_report(None, 7, &r, &(), read);
         assert!(on_request.contains("stopped on request"), "{on_request}");
         assert!(on_request.contains("next:"), "{on_request}");
     }
@@ -643,7 +693,13 @@ mod tests {
                 .map(|i| mem.get(&(addr + i as u32)).copied())
                 .collect()
         };
-        let report = stop_report(Some(&Breakpoint::LineA(0xA913)), 99, &r, frame_and_code);
+        let report = stop_report(
+            Some(&Breakpoint::LineA(0xA913)),
+            99,
+            &r,
+            &(),
+            frame_and_code,
+        );
         assert!(report.contains("trap _NewWindow ($A913)"), "{report}");
         assert!(
             report.contains("the trap was called at $00402A04"),
@@ -659,8 +715,115 @@ mod tests {
         let mut r = regs();
         r.sr.set_supervisor(true);
         r.isp = 0x9000_0000;
-        let report = stop_report(Some(&Breakpoint::ExceptionVector(0x10)), 1, &r, read);
+        let report = stop_report(Some(&Breakpoint::ExceptionVector(0x10)), 1, &r, &(), read);
         assert!(!report.contains("taken at"), "{report}");
         assert!(report.contains("exception Illegal Instruction"), "{report}");
+    }
+
+    /// Functions at fixed places: (name, start, size)
+    struct Names(Vec<(&'static str, u32, u32)>);
+
+    impl Symbolize for Names {
+        fn name_of(&self, address: u32) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(_, start, size)| (*start..start + size).contains(&address))
+                .map(|(name, start, _)| match address - start {
+                    0 => (*name).to_string(),
+                    off => format!("{name}+0x{off:X}"),
+                })
+        }
+        fn address_of(&self, name: &str) -> Option<u32> {
+            self.0
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .map(|(_, a, _)| *a)
+        }
+    }
+
+    /// DoMenu is where `CODE` is in the stop reports' memory
+    fn names() -> Names {
+        Names(vec![
+            ("DoMenu", 0x0040_2A00, 0x20),
+            ("ShowState", 0x0040_2B00, 0x40),
+        ])
+    }
+
+    #[test]
+    fn a_function_is_an_address() {
+        let n = names();
+        let at = |text: &str| parse_address(text, &regs(), &n);
+        assert_eq!(at("DoMenu").unwrap(), 0x0040_2A00);
+        assert_eq!(at("DoMenu+$1E").unwrap(), 0x0040_2A1E);
+        assert_eq!(at("ShowState - 4").unwrap(), 0x0040_2AFC);
+        // A register comes first, whatever a function is called
+        assert_eq!(at("pc").unwrap(), 0x0040_2A10);
+        let err = at("NoSuchFunction").unwrap_err().to_string();
+        assert!(err.contains("function of the program"), "{err}");
+        // With no symbols at all it is the same error
+        assert!(parse_address("DoMenu", &regs(), &()).is_err());
+    }
+
+    #[test]
+    fn a_breakpoint_on_a_function() {
+        let n = names();
+        let args = json!({"kind": "exec", "address": "ShowState+4"});
+        let bps = parse_breakpoints(&args, &regs(), &n).unwrap();
+        assert_eq!(bps, [Breakpoint::Execution(0x0040_2B04)]);
+        assert_eq!(
+            describe_breakpoint_at(&bps[0], &n),
+            "exec $00402B04 <ShowState+0x4>"
+        );
+        // Not for what isn't an address
+        assert_eq!(
+            describe_breakpoint_at(&Breakpoint::ExceptionVector(8), &n),
+            "exception Bus Error (vector $08)"
+        );
+    }
+
+    #[test]
+    fn instructions_and_registers_say_which_function() {
+        let n = names();
+        let lines = disassemble(0x0040_2A00, &bytes(&CODE), 3, &n);
+        assert!(
+            lines[0].starts_with("$00402A00 <DoMenu>  4E71"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("$00402A02 <DoMenu+0x2>  4AFC"),
+            "{}",
+            lines[1]
+        );
+        // Outside any function, none
+        let lines = disassemble(0x0010_0000, &bytes(&CODE), 1, &n);
+        assert!(lines[0].starts_with("$00100000  4E71"), "{}", lines[0]);
+        let v = format_registers(&regs(), &n);
+        assert_eq!(v["pc_in"], "DoMenu+0x10");
+        assert!(format_registers(&regs(), &())["pc_in"].is_null());
+    }
+
+    #[test]
+    fn a_stop_report_says_where_in_the_program() {
+        let n = names();
+        let mut r = regs();
+        r.pc = 0x0000_F000;
+        r.sr.set_supervisor(true);
+        r.isp = 0x1000;
+        let report = stop_report(Some(&Breakpoint::ExceptionVector(0x08)), 5, &r, &n, read);
+        // The exception was taken at $402A00, the start of DoMenu
+        assert!(report.contains("taken at $00402A00 <DoMenu>"), "{report}");
+        assert!(report.contains("$00402A00 <DoMenu>  4E71"), "{report}");
+        // The handler is in the ROM or the System: no name
+        assert!(report.contains("PC=$0000F000\n"), "{report}");
+
+        let mut at = regs();
+        at.pc = 0x0040_2B04;
+        let report = stop_report(Some(&Breakpoint::Execution(0x0040_2B04)), 5, &at, &n, read);
+        assert!(
+            report.contains("exec $00402B04 <ShowState+0x4>"),
+            "{report}"
+        );
+        assert!(report.contains("PC=$00402B04 <ShowState+0x4>"), "{report}");
     }
 }

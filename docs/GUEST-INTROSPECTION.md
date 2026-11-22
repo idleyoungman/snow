@@ -101,6 +101,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 |---|---|
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). A program that runs but never waits for input is a result (`idle: false`, why, the windows), not an error. |
 | `launch` | Starts a program on the Mac that is running, without a reboot, from a floppy: see [Starting a program without a reboot](#starting-a-program-without-a-reboot). |
+| `symbols` | The names of a program's functions, for the debugger: see [Symbols](#symbols). |
 | `registers`, `memory`, `disassemble`, `breakpoint`, `cpu`, `trap_history` | The debugger: the CPU's registers, memory, instructions, breakpoints (including one that stops the guest when a program crashes), stepping, and the system calls a program makes: see [The debugger](#the-debugger). |
 | `save_state`, `load_state` | A checkpoint of the whole Mac, memory and disk, to a new file, and back to it: see [Saving and restoring the Mac](#saving-and-restoring-the-mac). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
@@ -462,10 +463,80 @@ come back in three tries; recording costs nothing measurable (20M cycles in 0.46
 off). The cause is not known.
 
 Not done: writing memory or registers, a condition on a breakpoint (a register value, a count), an
-instruction trace (the core has `SetInstructionHistory`), symbols for a program's code, breakpoints
+instruction trace (the core has `SetInstructionHistory`), breakpoints
 that survive `load_state` (a restored Mac has the ones in its state; not checked), other CPUs'
 exception frames than the 68040's (the frame is read as SR, PC, and a word: the 68000's group 0
 frames have more before them), and a system error that shows a bomb.
+
+## Symbols
+
+A crash report that says "the exception was taken at `$00746C3E`" is a long way from the line that
+caused it. With the program's symbols it says `<DoMenu+0xE0>`. Retro68 writes them next to every
+build, in an ELF file: `LoopTest.bin` has `LoopTest.code.bin.gdb`. **`deploy` and `launch` load that
+file by themselves** when it is beside the `.bin`, and say `"symbols": "1127 from …"` in their
+result; `symbols` `load` does it by hand (the `.gdb` or the `.bin`, and `application` if the guest
+calls the program something else), and `clear`, `status`, `refresh`, `lookup` and `list` do the
+rest. Only one program's symbols are loaded: a new `deploy` or `launch` replaces them, `boot` drops
+them, `load_state` keeps them and places them again.
+
+Where they show:
+- an address can be a function's name, in any tool that takes one: `memory ShowState`, `disassemble
+  DoMenu+$20`, `breakpoint exec DoMenu`;
+- `disassemble` puts `<DoMenu+0xE0>` after each address, `registers` has `pc_in`, and a stop report
+  says where the PC and the instruction that faulted are, and which function an `exec` breakpoint
+  is in;
+- `trap_history` names the caller of each system call: `PC=$00746730 <ShowState+0x12C>  _SetWTitle`.
+
+Only the program's own code has names. The ROM and the System, whose addresses are above and below
+it, don't. The functions that Retro68 links into the program do (`_start`, `Retro68Relocate`, the
+C library's): 618 of the 1127 in LoopTest's file were in memory, the rest being in segments that
+weren't loaded.
+
+**How an address in the guest becomes a name.** A program is linked at addresses from 0 and loaded
+as CODE segments, each a resource that the Segment Loader puts where it likes, so the same function
+is at different places under `deploy` and under `launch` (LoopTest's `illegal` instruction is at
+`$00746C3E` from a deploy and `$007299BE` from a launch, and is `DoMenu+0xE0` in both). The ELF
+file has one section per segment (`.code00002` is CODE 2; a single-segment program's is `.text`,
+CODE 1) with its link address, and the symbols in it. The guest's resource maps say where each
+loaded CODE resource's block is, and the code starts after its header. So a function's address is
+the segment's start, plus its link address less the section's (`SymbolTable` in
+`mcp/src/symbols.rs`, which reads the ELF by hand: 32-bit big-endian, the section headers and the
+symbol table, with no new dependency; `resources_of_type` and `read_code_segments` in
+`core/src/util/mac/resource.rs`, with their own `GuestRead::CodeSegments` read).
+
+Found by checking a name against the ELF: **the CODE header isn't always 4 bytes.** The first
+version assumed 4 (the near-model header) and put every name `0x24` bytes off, so the `illegal`
+instruction read as `DoMenu+0x104` and not the `DoMenu+0xE0` that `objdump` gave. A far-model
+segment, which Retro68 makes for the segments after the first, has a header of `0x28` bytes and
+starts with `$FFFF`; the first word says which. A block whose first word can't be read has no
+address, not a guessed one. The test that caught it, and now guards it, is
+`a_real_retro68_build` in `mcp/src/symbols.rs`, which runs against a real `.gdb` (it is ignored
+unless `SNOW_MCP_GDB` names one) and expects `$746C3E` to be `DoMenu+0xE0`.
+
+**When it is placed.** The segments' places are read after a `deploy`, a `launch`, a `load_state`
+and a `symbols` `load` or `refresh`, and while the CPU is stopped, when it takes no time. In
+between they are as they were last read: the Memory Manager can move a segment that isn't locked,
+so a name can be stale for a program that unloads and reloads segments. The read is of the
+program's own resource maps, which are the current process's, so it is done when the program is the
+current process (as a crash leaves it) and otherwise when the program next asks for an event.
+
+Checked live, with LoopTest:
+- under `deploy`, with `crash` set, Test/Illegal Instruction gave "the exception was taken at
+  `$00746C3E <DoMenu+0xE0>` … `ILLEGAL`", `symbols lookup` of that address gave `DoMenu+0xE0`, and of
+  `DoMenu` gave `$00746B5E`; `disassemble DoMenu` showed `LINK.w A6,#-264`;
+- `trap_history` of a click: `<ShowState+0x12C>  _SetWTitle` and `<ShowState+0x15E>  _InvalRect`,
+  the offsets `objdump` gave;
+- `breakpoint exec DoMenu` stopped the program on entering it, `exec ShowState` likewise, both by name,
+  and `cpu resume` went on;
+- under `launch`, after deploying SnowLaunch (whose symbols loaded, and were replaced), LoopTest was
+  somewhere else and the report still said `<DoMenu+0xE0>`;
+- 101 tests in the MCP crate, 10 for the ELF reader and the table, 4 for symbols in the debugger's
+  vocabulary, and 11 in the core for the resource maps.
+
+Not done: source files and lines (the ELF has DWARF, and the toolchain's `addr2line` reads it: a
+file and a line for `<DoMenu+0xE0>`), global variables and the data segment (`memory gCount`:
+the data is in the A5 world, which is placed differently), C++ names (they stay mangled), symbols
+for a second program at once, and the System's or the ROM's.
 
 ## Saving and restoring the Mac
 
@@ -794,8 +865,8 @@ rest is coverage that can grow as programs need it.
   ([Getting results out](#getting-results-out)). A file it doesn't flush may not be on the disk.
 - The debugger reads and stops; it can't change anything. Writing memory and registers
   (`EmulatorCommand::InspectWrite` and `WriteRegister` exist in the core), conditions on a
-  breakpoint, a trace of instructions, and names for the code of a program (a Retro68 build has
-  them) aren't there. See [The debugger](#the-debugger).
+  breakpoint, and a trace of instructions aren't there. See [The debugger](#the-debugger). Names
+  for a program's code are: [Symbols](#symbols).
 
 **Deploy and launch**
 - Only one program of our own has been deployed, [LoopTest](#looptest-a-program-of-our-own). One
@@ -844,8 +915,8 @@ In rough order:
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
 3. **More tools for the control surface.** Writing memory and registers, an instruction trace, and
-   symbols from a program's build for the debugger. `snow-drive` could become a thin command-line
-   client of the crate's `Driver`.
+   source lines and global variables for the debugger ([Symbols](#symbols)). `snow-drive` could
+   become a thin command-line client of the crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): output and exit status.

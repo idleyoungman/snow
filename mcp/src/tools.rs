@@ -14,6 +14,7 @@ use crate::driver::{BootConfig, Driver, Halted, StepTo, Timeout, check_not_base}
 use crate::keys;
 use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
 use crate::summary;
+use crate::symbols::{self, SymbolTable, Symbolize};
 
 /// The most cycles a call may run the guest for, so that a call returns in
 /// time for the client that waits for it: about 3 minutes of guest time
@@ -27,6 +28,10 @@ const LAUNCHER: &str = "SnowLaunch";
 
 /// The fewest cycles between two looks of `wait_for`
 const MIN_POLL: u64 = 100_000;
+
+/// How long to wait for a program to ask for an event, to read where its code is:
+/// it does many times a second
+const SYMBOL_WAIT: u64 = 100_000_000;
 
 /// What the debugger returns by default, and at most
 const DEFAULT_MEMORY_BYTES: u64 = 64;
@@ -42,6 +47,8 @@ const MAX_READ_BYTES: u64 = 1024 * 1024;
 #[derive(Default)]
 pub struct Server {
     driver: Option<Driver>,
+    /// The symbols of the program being debugged, if its build has them
+    symbols: Option<SymbolTable>,
 }
 
 impl Server {
@@ -59,6 +66,7 @@ impl Server {
             "read_file" => self.read_file(args),
             "wait_for" => self.wait_for(args),
             "launch" => self.launch(args),
+            "symbols" => self.symbols_tool(args),
             "registers" => self.registers(),
             "memory" => self.memory(args),
             "disassemble" => self.disassemble(args),
@@ -138,6 +146,8 @@ impl Server {
             ram_mb: ram_mb(args),
         };
         let model = self.start(&config)?;
+        // Whatever program the symbols were for isn't known to be there
+        self.symbols = None;
         Ok(ToolResult::text(format!(
             "booted a {model}; wait_idle with settle 20000000 to let startup finish"
         )))
@@ -181,7 +191,15 @@ impl Server {
         report.insert("disk".into(), json!(deployed.disk));
         let budget = cycles_arg(args, "budget", Some(3_000_000_000))?;
         let context = format!("deployed to {} and booted", deployed.run_dir.display());
-        self.started(&deployed.application, budget, report, &context)
+        self.load_symbols_of(
+            Path::new(str_arg(args, "app")?),
+            &deployed.application,
+            &mut report,
+        );
+        let result = self.started(&deployed.application, budget, report, &context);
+        // The program is running: where its code is
+        self.refresh_symbols(true);
+        result
     }
 
     /// Waits for a program that has just been started to wait for input, and
@@ -233,15 +251,201 @@ impl Server {
 
     // ---- The debugger
 
+    /// The driver, and the program's symbols, which name nothing if there are
+    /// none
+    fn debugger(&mut self) -> Result<(&mut Driver, &dyn Symbolize)> {
+        let d = self
+            .driver
+            .as_mut()
+            .context("no Mac is booted: call boot first")?;
+        let symbols: &dyn Symbolize = match &self.symbols {
+            Some(table) => table,
+            None => &(),
+        };
+        Ok((d, symbols))
+    }
+
+    /// Reads where the program's CODE segments are loaded, if it has symbols.
+    /// From the current process when that is the program, whose resource maps
+    /// are then in the globals; if it isn't, and `may_wait`, when the program
+    /// next asks for an event, which lets time pass. Returns whether they were
+    /// placed; what isn't read stays as it was.
+    fn refresh_symbols(&mut self, may_wait: bool) -> bool {
+        let (Some(d), Some(table)) = (self.driver.as_mut(), self.symbols.as_mut()) else {
+            return false;
+        };
+        if let Ok(found) = d.code_segments(None, 0) {
+            if found.application.as_deref() == Some(table.application.as_str()) {
+                table.place(&found.segments);
+                return true;
+            }
+        }
+        if may_wait && d.halted().is_none() {
+            if let Ok(found) = d.code_segments(Some(&table.application), SYMBOL_WAIT) {
+                table.place(&found.segments);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The same, while the CPU is stopped, when nothing runs to read it: so
+    /// the debugger's tools can do it whenever they look
+    fn refresh_symbols_if_stopped(&mut self) {
+        if self.driver.as_ref().is_some_and(|d| d.halted().is_some()) {
+            self.refresh_symbols(false);
+        }
+    }
+
+    /// Loads the symbols a program's build has, if it has any, and says so in
+    /// `report`; those of the program before are gone either way
+    fn load_symbols_of(&mut self, app: &Path, application: &str, report: &mut Map<String, Value>) {
+        self.symbols = None;
+        let Some(file) = symbols::symbol_file_of(app) else {
+            return;
+        };
+        match std::fs::read(&file)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| symbols::parse_elf(&bytes))
+        {
+            Ok(elf) => {
+                report.insert(
+                    "symbols".into(),
+                    json!(format!("{} from {}", elf.symbols.len(), file.display())),
+                );
+                self.symbols = Some(SymbolTable::new(application, &file, elf));
+            }
+            Err(e) => {
+                report.insert(
+                    "symbols_error".into(),
+                    json!(format!("{}: {e:#}", file.display())),
+                );
+            }
+        }
+    }
+
+    /// The program's symbols: load, look up, list
+    fn symbols_tool(&mut self, args: &Value) -> Result<ToolResult> {
+        let action = opt_str(args, "action").unwrap_or("status");
+        match action {
+            "load" => {
+                let path = Path::new(str_arg(args, "path")?);
+                let file = symbols::symbol_file_of(path).with_context(|| {
+                    format!(
+                        "no symbol file for {path:?}: give the .gdb file Retro68 writes, \
+                         Program.code.bin.gdb, or the Program.bin next to it"
+                    )
+                })?;
+                // The guest calls a program by the name in its MacBinary file
+                let application = match opt_str(args, "application") {
+                    Some(name) => name.to_owned(),
+                    None => deploy::macbinary_name(path).unwrap_or_else(|_| {
+                        let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+                        name.unwrap_or_default()
+                            .split(".code.bin.gdb")
+                            .next()
+                            .unwrap_or_default()
+                            .trim_end_matches(".gdb")
+                            .to_owned()
+                    }),
+                };
+                let elf = symbols::parse_elf(&std::fs::read(&file)?)
+                    .with_context(|| format!("reading {file:?}"))?;
+                self.symbols = Some(SymbolTable::new(&application, &file, elf));
+                self.refresh_symbols(true);
+                self.symbols_status()
+            }
+            "refresh" => {
+                if self.symbols.is_none() {
+                    bail!("no symbols are loaded: action load");
+                }
+                self.refresh_symbols(true);
+                self.symbols_status()
+            }
+            "status" => self.symbols_status(),
+            "clear" => {
+                self.symbols = None;
+                Ok(ToolResult::text("no symbols loaded"))
+            }
+            "lookup" => {
+                self.refresh_symbols_if_stopped();
+                let (d, symbols) = self.debugger()?;
+                if let Some(name) = opt_str(args, "name") {
+                    let address = symbols.address_of(name).with_context(|| {
+                        format!("no function {name:?} in memory: loaded symbols, and the program loaded?")
+                    })?;
+                    return Ok(ToolResult::text(
+                        json!({"name": name, "address": format!("${address:08X}")}).to_string(),
+                    ));
+                }
+                let address =
+                    debug::parse_address(str_arg(args, "address")?, &d.registers(), symbols)?;
+                Ok(ToolResult::text(
+                    json!({
+                        "address": format!("${address:08X}"),
+                        "symbol": symbols.name_of(address),
+                    })
+                    .to_string(),
+                ))
+            }
+            "list" => {
+                let Some(table) = &self.symbols else {
+                    bail!("no symbols are loaded: action load");
+                };
+                let filter = opt_str(args, "filter").map(str::to_lowercase);
+                let limit = args
+                    .get("limit")
+                    .map(|v| v.as_u64().context("limit is a number"))
+                    .transpose()?
+                    .map_or(40, |n| n.clamp(1, 500)) as usize;
+                let matching: Vec<_> = table
+                    .placed()
+                    .into_iter()
+                    .filter(|(_, s)| {
+                        filter
+                            .as_ref()
+                            .is_none_or(|f| s.name.to_lowercase().contains(f))
+                    })
+                    .collect();
+                let mut out = format!(
+                    "{} functions in memory, of {} in the file, showing {}:\n",
+                    matching.len(),
+                    table.symbol_count(),
+                    matching.len().min(limit)
+                );
+                for (address, symbol) in matching.iter().take(limit) {
+                    out.push_str(&format!(
+                        "${address:08X}  {:>6}  {}\n",
+                        symbol.size, symbol.name
+                    ));
+                }
+                Ok(ToolResult::text(out))
+            }
+            other => bail!("no action {other:?}: load, refresh, status, lookup, list or clear"),
+        }
+    }
+
+    fn symbols_status(&self) -> Result<ToolResult> {
+        Ok(ToolResult::text(self.symbols.as_ref().map_or_else(
+            || "no symbols loaded: they load with deploy and launch when the build's .gdb file is next to the program, or with action load".to_string(),
+            |t| t.status().to_string(),
+        )))
+    }
+
     /// What to say of a CPU that has stopped: why, where, and what is there
     fn stopped_text(&mut self, halted: &Halted) -> String {
-        let Some(d) = self.driver.as_mut() else {
+        self.refresh_symbols_if_stopped();
+        let Ok((d, symbols)) = self.debugger() else {
             return halted.to_string();
         };
         let regs = d.registers();
-        let mut text = debug::stop_report(halted.cause.as_ref(), halted.cycles, &regs, |a, n| {
-            d.read_memory(a, n)
-        });
+        let mut text = debug::stop_report(
+            halted.cause.as_ref(),
+            halted.cycles,
+            &regs,
+            symbols,
+            |a, n| d.read_memory(a, n),
+        );
         text.push_str(
             "the guest doesn't run while it is stopped: look with registers, memory, disassemble, \
              then cpu resume (and let it run with run or wait_idle), or step\n",
@@ -250,8 +454,9 @@ impl Server {
     }
 
     fn registers(&mut self) -> Result<ToolResult> {
-        let d = self.driver()?;
-        let mut registers = debug::format_registers(&d.registers());
+        self.refresh_symbols_if_stopped();
+        let (d, symbols) = self.debugger()?;
+        let mut registers = debug::format_registers(&d.registers(), symbols);
         let state = d.halted().map_or_else(
             || "running: paused between calls".to_string(),
             ToString::to_string,
@@ -261,8 +466,9 @@ impl Server {
     }
 
     fn memory(&mut self, args: &Value) -> Result<ToolResult> {
-        let d = self.driver()?;
-        let address = debug::parse_address(str_arg(args, "address")?, &d.registers())?;
+        self.refresh_symbols_if_stopped();
+        let (d, symbols) = self.debugger()?;
+        let address = debug::parse_address(str_arg(args, "address")?, &d.registers(), symbols)?;
         let length =
             args.get("length")
                 .map(|v| v.as_u64().context("length is a number of bytes"))
@@ -273,9 +479,11 @@ impl Server {
     }
 
     fn disassemble(&mut self, args: &Value) -> Result<ToolResult> {
-        let d = self.driver()?;
+        self.refresh_symbols_if_stopped();
+        let (d, symbols) = self.debugger()?;
         let regs = d.registers();
-        let address = debug::parse_address(opt_str(args, "address").unwrap_or("pc"), &regs)?;
+        let address =
+            debug::parse_address(opt_str(args, "address").unwrap_or("pc"), &regs, symbols)?;
         let count = args
             .get("count")
             .map(|v| v.as_u64().context("count is a number of instructions"))
@@ -283,7 +491,7 @@ impl Server {
             .map_or(10, |n| n.clamp(1, MAX_INSTRUCTIONS)) as usize;
         // An instruction is at most 10 bytes: a longer one is no instruction
         let bytes = d.read_memory(address, count * 10);
-        let lines = debug::disassemble(address, &bytes, count);
+        let lines = debug::disassemble(address, &bytes, count, symbols);
         if lines.is_empty() {
             bail!("nothing to disassemble at ${address:08X}: it can't be read");
         }
@@ -292,39 +500,37 @@ impl Server {
 
     fn breakpoint(&mut self, args: &Value) -> Result<ToolResult> {
         let action = opt_str(args, "action").unwrap_or("set");
-        let d = self.driver()?;
+        self.refresh_symbols_if_stopped();
+        let (d, symbols) = self.debugger()?;
         let regs = d.registers();
+        let describe = |bp: &_| debug::describe_breakpoint_at(bp, symbols);
         let mut changed = vec![];
         match action {
             "set" => {
-                for bp in debug::parse_breakpoints(args, &regs)? {
+                for bp in debug::parse_breakpoints(args, &regs, symbols)? {
                     if d.set_breakpoint(bp)? {
-                        changed.push(debug::describe_breakpoint(&bp));
+                        changed.push(describe(&bp));
                     }
                 }
             }
             "clear" => {
-                for bp in debug::parse_breakpoints(args, &regs)? {
+                for bp in debug::parse_breakpoints(args, &regs, symbols)? {
                     if d.clear_breakpoint(bp)? {
-                        changed.push(debug::describe_breakpoint(&bp));
+                        changed.push(describe(&bp));
                     }
                 }
             }
             "clear_all" => {
                 for bp in d.breakpoints() {
                     if d.clear_breakpoint(bp)? {
-                        changed.push(debug::describe_breakpoint(&bp));
+                        changed.push(describe(&bp));
                     }
                 }
             }
             "list" => (),
             other => bail!("no action {other:?}: set, clear, clear_all or list"),
         }
-        let now: Vec<String> = d
-            .breakpoints()
-            .iter()
-            .map(debug::describe_breakpoint)
-            .collect();
+        let now: Vec<String> = d.breakpoints().iter().map(describe).collect();
         Ok(ToolResult::text(
             json!({"action": action, "changed": changed, "breakpoints": now}).to_string(),
         ))
@@ -376,7 +582,8 @@ impl Server {
 
     fn trap_history(&mut self, args: &Value) -> Result<ToolResult> {
         let action = opt_str(args, "action").unwrap_or("read");
-        let d = self.driver()?;
+        self.refresh_symbols_if_stopped();
+        let (d, symbols) = self.debugger()?;
         match action {
             "start" => {
                 d.set_trap_history(true)?;
@@ -421,9 +628,10 @@ impl Server {
                 );
                 for e in shown {
                     out.push_str(&format!(
-                        "cycle {:>12}  PC=${:08X}  _{} (${:04X})\n",
+                        "cycle {:>12}  PC=${:08X}{}  _{} (${:04X})\n",
                         e.cycles,
                         e.pc,
+                        debug::place(symbols, e.pc),
                         name(e.trap).unwrap_or("unknown"),
                         e.trap
                     ));
@@ -463,6 +671,8 @@ impl Server {
         let model = driver.model.clone();
         let saved = Driver::state_saved(path).unwrap_or_default();
         self.driver = Some(driver);
+        // Memory is as it was then: so is where the program's code was
+        self.refresh_symbols(true);
         Ok(ToolResult::text(format!(
             "restored a {model} saved {saved} in {:.1} s; it is as it was then, so wait_idle \
              with settle 20000000 to be sure it is waiting",
@@ -512,7 +722,10 @@ impl Server {
         let mut report = Map::new();
         report.insert("application".into(), json!(name));
         report.insert("previous".into(), json!(format!("{quit:?}")));
-        self.started(&name, budget, report, "launched from a floppy")
+        self.load_symbols_of(app, &name, &mut report);
+        let result = self.started(&name, budget, report, "launched from a floppy");
+        self.refresh_symbols(true);
+        result
     }
 
     /// Runs until a window, or an item in one, is as asked for
@@ -796,6 +1009,34 @@ fn specs() -> Vec<ToolSpec> {
                     "max_bytes": {"type": "integer", "description": "Bytes to return at most (default 65536, at most 1048576)"},
                 }),
                 &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "symbols",
+            description: "The names of a program's functions, for the debugger: registers, disassemble, \
+                stop reports and trap_history then say `<DoMenu+0x1E>` for an address in a function, \
+                and an address can be a function's name (`memory DoMenu`, `breakpoint exec DoMenu`, \
+                `DoMenu+$20`). They come from the ELF file Retro68 writes next to a build, \
+                `Program.code.bin.gdb`, and deploy and launch load it by themselves when it is next to \
+                the `.bin`. Where the program's code is in memory comes from the guest's own \
+                resource maps (each CODE segment is loaded where the Segment Loader likes), and is read \
+                again after a launch, a deploy and load_state, and whenever the CPU is stopped. \
+                Actions: `load` (`path` of the .gdb file or the .bin, and `application` if the guest \
+                calls the program something else), `status`, `refresh`, `lookup` (an `address` to its \
+                function, or a `name` to its address), `list` (the functions in memory, by `filter` \
+                and `limit`) and `clear`. Only the program's own code has names: the ROM and the \
+                System don't.".into(),
+            schema: object(
+                &json!({
+                    "action": {"type": "string", "description": "load, refresh, status (default), lookup, list or clear"},
+                    "path": {"type": "string", "description": "For load: the .gdb file, or the .bin built with it"},
+                    "application": {"type": "string", "description": "For load: the program's name in the guest, if not its MacBinary file's"},
+                    "address": {"type": "string", "description": "For lookup: as for memory"},
+                    "name": {"type": "string", "description": "For lookup: a function's name"},
+                    "filter": {"type": "string", "description": "For list: only names containing this"},
+                    "limit": {"type": "integer", "description": "For list: how many (default 40, at most 500)"},
+                }),
+                &[],
             ),
         },
         ToolSpec {
@@ -1115,6 +1356,50 @@ mod tests {
         assert!(text(&load).contains("isn't a file"), "{}", text(&load));
         let none = server.call("load_state", &json!({}));
         assert!(text(&none).contains("path is a string"), "{}", text(&none));
+    }
+
+    #[test]
+    fn symbols_without_a_program_or_a_mac() {
+        let mut server = Server::default();
+        let text = |r: &ToolResult| match &r.content[0] {
+            Content::Text(t) => t.clone(),
+            Content::Png(_) => String::new(),
+        };
+        let status = server.call("symbols", &json!({}));
+        assert!(
+            text(&status).contains("no symbols loaded"),
+            "{}",
+            text(&status)
+        );
+        let list = server.call("symbols", &json!({"action": "list"}));
+        assert!(
+            text(&list).contains("no symbols are loaded"),
+            "{}",
+            text(&list)
+        );
+        let missing = server.call(
+            "symbols",
+            &json!({"action": "load", "path": "/nonexistent/P.bin"}),
+        );
+        assert!(
+            text(&missing).contains("no symbol file"),
+            "{}",
+            text(&missing)
+        );
+        let lookup = server.call("symbols", &json!({"action": "lookup", "address": "pc"}));
+        assert!(
+            text(&lookup).contains("no Mac is booted"),
+            "{}",
+            text(&lookup)
+        );
+        let bad = server.call("symbols", &json!({"action": "nope"}));
+        assert!(text(&bad).contains("no action"), "{}", text(&bad));
+        let refresh = server.call("symbols", &json!({"action": "refresh"}));
+        assert!(
+            text(&refresh).contains("no symbols are loaded"),
+            "{}",
+            text(&refresh)
+        );
     }
 
     #[test]

@@ -626,6 +626,7 @@ impl EmulatorState {
                 EmulatorEvent::ScrapText(text) => self.scrap_text = Some(text),
                 EmulatorEvent::WindowList(_)
                 | EmulatorEvent::MenuBar(_)
+                | EmulatorEvent::CodeSegments(_)
                 | EmulatorEvent::EventWaits(_) => (),
                 EmulatorEvent::RecordedInput(i) => {
                     if let Err(e) = std::fs::write(

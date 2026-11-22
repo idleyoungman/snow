@@ -27,6 +27,7 @@ mod window;
 
 pub use events::{EventState, read_application, read_event_state};
 pub use menu::{Menu, MenuBar, MenuItem, SystemMenu, read_menu_bar};
+pub use resource::{CodeSegment, CodeSegments, read_code_segments};
 pub use window::{
     Control, ControlHilite, ControlKind, Dialog, DialogItem, DialogItemKind, Window, WindowKind,
     WindowList, read_window_list,

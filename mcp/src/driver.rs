@@ -22,7 +22,7 @@ use snow_core::keymap::{KeyEvent, Keymap};
 use snow_core::mac::MacModel;
 use snow_core::renderer::DisplayBuffer;
 use snow_core::tickable::Tickable;
-use snow_core::util::mac::{Menu, MenuBar, Rect, Window, WindowList};
+use snow_core::util::mac::{CodeSegments, Menu, MenuBar, Rect, Window, WindowList};
 
 use crate::condition::Condition;
 use crate::deploy::Scratch;
@@ -126,6 +126,7 @@ pub struct BootConfig {
 struct Answers {
     window_list: Option<Option<WindowList>>,
     menu_bar: Option<Option<MenuBar>>,
+    code_segments: Option<Option<CodeSegments>>,
     event_waits: Option<Option<EventWaits>>,
 }
 
@@ -318,6 +319,9 @@ impl Driver {
             match event {
                 EmulatorEvent::WindowList(list) => self.answers.window_list = Some(list),
                 EmulatorEvent::MenuBar(bar) => self.answers.menu_bar = Some(bar),
+                EmulatorEvent::CodeSegments(segments) => {
+                    self.answers.code_segments = Some(segments);
+                }
                 EmulatorEvent::EventWaits(waits) => self.answers.event_waits = Some(waits),
                 EmulatorEvent::UserMessage(kind, message) => {
                     log::warn!("emulator ({kind:?}): {message}");
@@ -386,6 +390,7 @@ impl Driver {
                 None => match what {
                     GuestRead::WindowList => EmulatorCommand::ReadWindowList,
                     GuestRead::MenuBar => EmulatorCommand::ReadMenuBar,
+                    GuestRead::CodeSegments => EmulatorCommand::ReadCodeSegments,
                 },
                 Some(application) => EmulatorCommand::ReadAtNextRequest {
                     application: application.to_string(),
@@ -434,6 +439,19 @@ impl Driver {
     /// only seen when read at once.
     pub fn menu_bar(&mut self, application: Option<&str>, budget: u64) -> Result<MenuBar> {
         self.read(GuestRead::MenuBar, application, budget, |a| &mut a.menu_bar)
+    }
+
+    /// Where the CODE segments of the current process's application are
+    /// loaded: of whichever process is current, or, with an `application`, of
+    /// it as it is when it next asks for an event
+    pub fn code_segments(
+        &mut self,
+        application: Option<&str>,
+        budget: u64,
+    ) -> Result<CodeSegments> {
+        self.read(GuestRead::CodeSegments, application, budget, |a| {
+            &mut a.code_segments
+        })
     }
 
     fn event_waits(&mut self) -> Result<EventWaits> {

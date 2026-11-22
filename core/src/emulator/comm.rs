@@ -34,6 +34,8 @@ pub enum GuestRead {
     WindowList,
     /// Answered by [`EmulatorEvent::MenuBar`]
     MenuBar,
+    /// Answered by [`EmulatorEvent::CodeSegments`]
+    CodeSegments,
 }
 
 /// A command/event that can be sent to the emulator
@@ -109,6 +111,11 @@ pub enum EmulatorCommand {
     /// Reads the Menu Manager's menu bar of the current application:
     /// answered by [`EmulatorEvent::MenuBar`]
     ReadMenuBar,
+    /// Reads where the CODE segments of the current application are loaded:
+    /// answered by [`EmulatorEvent::CodeSegments`]. The resource maps are
+    /// the current process's, so for an application's own, use
+    /// [`EmulatorCommand::ReadAtNextRequest`].
+    ReadCodeSegments,
     /// Reads from the guest when `application` next asks for an event, which
     /// is when the Toolbox structures are the ones of that process, and
     /// between its operations. Answered by the event for what is read, which
@@ -273,6 +280,9 @@ pub enum EmulatorEvent {
     /// The current application's menus, left to right, if the menu list can
     /// be read
     MenuBar(Option<crate::util::mac::MenuBar>),
+    /// The current application's CODE segments and where they are in memory,
+    /// if the resource maps can be read
+    CodeSegments(Option<crate::util::mac::CodeSegments>),
     /// What the guest found when it asked for events, if they are tracked
     EventWaits(Option<EventWaits>),
     RecordedInput(InputRecording),

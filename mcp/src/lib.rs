@@ -8,4 +8,5 @@ pub mod driver;
 pub mod keys;
 pub mod protocol;
 pub mod summary;
+pub mod symbols;
 pub mod tools;

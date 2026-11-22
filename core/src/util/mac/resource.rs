@@ -90,6 +90,113 @@ pub(super) fn resource_id<F: FnMut(Address) -> Option<u8>>(
     Some(None)
 }
 
+/// The resources of `res_type` that the open file searched first has, as
+/// their IDs and handles, where a handle is 0 for a resource that isn't
+/// loaded. The files are searched from the most recently opened, which is the
+/// application's own, so a type it has isn't the System file's.
+///
+/// None if the maps can't be read or don't hold together. Empty if no open
+/// file has the type.
+pub(super) fn resources_of_type<F: FnMut(Address) -> Option<u8>>(
+    guest: &mut Guest<F>,
+    res_type: &[u8; 4],
+) -> Option<Vec<(i16, Address)>> {
+    let mut map_handle = guest.ptr(lowmem::TOP_MAP_HNDL)?;
+    let mut maps = 0;
+    while map_handle != 0 {
+        if maps == MAX_MAPS {
+            return None;
+        }
+        maps += 1;
+
+        let base = guest.deref(map_handle)?;
+        let types = base.wrapping_add(guest.u16(base.wrapping_add(map::TYPE_LIST))?.into());
+        let type_count = i32::from(guest.i16(types)?) + 1;
+        if !(0..=MAX_TYPES).contains(&type_count) {
+            return None;
+        }
+        for t in 0..type_count as Address {
+            let entry = types.wrapping_add(2).wrapping_add(t * map::TYPE_ENTRY_LEN);
+            if guest.bytes(entry, 4)? != res_type {
+                continue;
+            }
+            let count = i32::from(guest.i16(entry.wrapping_add(4))?) + 1;
+            if !(0..=MAX_RESOURCES).contains(&count) {
+                return None;
+            }
+            let refs = types.wrapping_add(guest.u16(entry.wrapping_add(6))?.into());
+            let mut found = Vec::with_capacity(count as usize);
+            for r in 0..count as Address {
+                let reference = refs.wrapping_add(r * map::REF_ENTRY_LEN);
+                let handle = guest.u32(reference.wrapping_add(map::REF_HANDLE))?;
+                found.push((guest.i16(reference)?, handle & HANDLE_ADDRESS));
+            }
+            return Some(found);
+        }
+        map_handle = guest.ptr(base.wrapping_add(map::NEXT_MAP))?;
+    }
+    Some(vec![])
+}
+
+/// A CODE segment of the running application: where its code is, if it is in
+/// memory
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSegment {
+    /// The ID of the 'CODE' resource: the segment's number
+    pub id: i16,
+    /// The address of its first instruction, which is after the resource's own
+    /// header ([`code_header_len`]). None if it isn't loaded, or has been
+    /// purged.
+    pub start: Option<Address>,
+    /// The bytes of code from there
+    pub size: Option<u32>,
+}
+
+/// The CODE segments of the current application, which is the one whose
+/// resource file is searched first. Read when it is the one that is running,
+/// or the maps are another process's: see `ReadAtNextRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSegments {
+    /// As for [`super::WindowList::application`]
+    pub application: Option<String>,
+    pub segments: Vec<CodeSegment>,
+}
+
+/// The size of the header of a 'CODE' resource, what the Segment Loader keeps
+/// ahead of the code, from its first word: a near-model segment has 4 bytes
+/// (the first is where its entries are in the jump table), and a far-model
+/// one, which Retro68 makes for the segments after the first, has 0x28, and
+/// starts with `$FFFF`.
+const fn code_header_len(first_word: u16) -> Address {
+    if first_word == 0xFFFF { 0x28 } else { 4 }
+}
+
+/// Reads the application's CODE segments. `read` reads a byte of memory at a
+/// logical address. None if the resource maps can't be read.
+pub fn read_code_segments(read: impl FnMut(Address) -> Option<u8>) -> Option<CodeSegments> {
+    let mut guest = Guest::new(read)?;
+    let application = guest.application()?;
+    let segments = resources_of_type(&mut guest, b"CODE")?
+        .into_iter()
+        .map(|(id, handle)| {
+            let block = (handle != 0).then(|| guest.deref(handle)).flatten();
+            // Where the code starts: a block whose header can't be read has
+            // no address, not a guessed one
+            let header = block.and_then(|b| guest.u16(b)).map(code_header_len);
+            CodeSegment {
+                id,
+                start: block.zip(header).map(|(b, header)| b.wrapping_add(header)),
+                size: header
+                    .and_then(|header| guest.handle_size(handle).map(|s| s.saturating_sub(header))),
+            }
+        })
+        .collect();
+    Some(CodeSegments {
+        application,
+        segments,
+    })
+}
+
 /// Resource maps built in memory, for tests
 #[cfg(test)]
 pub(super) mod fixtures {
@@ -210,6 +317,144 @@ mod tests {
         let mem = memory(0);
         assert_eq!(id(&mem, b"CDEF", 0x6000), Some(None));
         assert_eq!(id(&memory(0x1000), b"CDEF", 0), Some(None));
+    }
+
+    /// The name of the current application, as the guest keeps it
+    fn with_application(mem: &mut Memory, name: &str) {
+        mem.insert(0x0910, name.len() as u8);
+        for (i, b) in name.bytes().enumerate() {
+            mem.insert(0x0911 + i as u32, b);
+        }
+    }
+
+    /// A relocatable block of `size` bytes at `block`, which `handle` points to
+    /// (24-bit mode: a header of 8 bytes in front, flags in the master pointer),
+    /// that starts with the word `first`
+    fn put_block(mem: &mut Memory, handle: u32, block: u32, size: u32, first: u16) {
+        for (i, b) in first.to_be_bytes().iter().enumerate() {
+            mem.insert(block + i as u32, *b);
+        }
+        let physical = (8 + size + 3) & !3;
+        let correction = physical - 8 - size;
+        let header = ((0x40 | correction) << 24) | physical;
+        for (i, b) in header.to_be_bytes().iter().enumerate() {
+            mem.insert(block - 8 + i as u32, *b);
+        }
+        for (i, b) in (0x8000_0000 | block).to_be_bytes().iter().enumerate() {
+            mem.insert(handle + i as u32, *b);
+        }
+    }
+
+    fn segments(mem: &Memory) -> Option<CodeSegments> {
+        read_code_segments(|addr| mem.get(&addr).copied())
+    }
+
+    #[test]
+    fn code_segments_start_after_the_resources_header_whichever_it_is() {
+        let mut mem = memory(0x1000);
+        with_application(&mut mem, "LoopTest");
+        put_map(
+            &mut mem,
+            0x1000,
+            0x2000,
+            0,
+            &[(b"CODE", &[(1, 0x6000), (2, 0x6100)])],
+        );
+        put_block(&mut mem, 0x6000, 0x8008, 0x100, 0);
+        put_block(&mut mem, 0x6100, 0x9008, 0x40, 0xFFFF);
+        assert_eq!(
+            segments(&mem),
+            Some(CodeSegments {
+                application: Some("LoopTest".to_string()),
+                segments: vec![
+                    CodeSegment {
+                        id: 1,
+                        start: Some(0x800C),
+                        size: Some(0xFC)
+                    },
+                    // A far-model segment, which starts with $FFFF, has a header
+                    // of 0x28 bytes
+                    CodeSegment {
+                        id: 2,
+                        start: Some(0x9008 + 0x28),
+                        size: Some(0x40 - 0x28)
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_block_whose_header_cant_be_read_has_no_address() {
+        let mut mem = memory(0x1000);
+        with_application(&mut mem, "LoopTest");
+        put_map(&mut mem, 0x1000, 0x2000, 0, &[(b"CODE", &[(1, 0x6000)])]);
+        put_block(&mut mem, 0x6000, 0x8008, 0x100, 0);
+        // The block is where the guest has no memory
+        for i in 0..2 {
+            mem.remove(&(0x8008 + i));
+        }
+        let found = segments(&mem).unwrap().segments;
+        assert_eq!((found[0].start, found[0].size), (None, None));
+    }
+
+    #[test]
+    fn a_segment_that_isnt_loaded_or_was_purged_has_no_address() {
+        let mut mem = memory(0x1000);
+        with_application(&mut mem, "LoopTest");
+        // 3 isn't loaded: no handle. 4 has one, whose block was purged: its
+        // master pointer is nil
+        put_map(
+            &mut mem,
+            0x1000,
+            0x2000,
+            0,
+            &[(b"CODE", &[(1, 0x6000), (3, 0), (4, 0x6200)])],
+        );
+        put_block(&mut mem, 0x6000, 0x8008, 0x100, 0);
+        for i in 0..4 {
+            mem.insert(0x6200 + i, 0);
+        }
+        let found = segments(&mem).unwrap().segments;
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].start, Some(0x800C));
+        assert_eq!(
+            (found[1].id, found[1].start, found[1].size),
+            (3, None, None)
+        );
+        assert_eq!(
+            (found[2].id, found[2].start, found[2].size),
+            (4, None, None)
+        );
+    }
+
+    #[test]
+    fn only_the_applications_own_file_has_its_segments() {
+        let mut mem = memory(0x1000);
+        with_application(&mut mem, "LoopTest");
+        // The application's file first, the System file after it, which has CODE too
+        put_map(
+            &mut mem,
+            0x1000,
+            0x2000,
+            0x1010,
+            &[(b"CODE", &[(1, 0x6000)])],
+        );
+        put_map(&mut mem, 0x1010, 0x3000, 0, &[(b"CODE", &[(9, 0x6100)])]);
+        put_block(&mut mem, 0x6000, 0x8008, 0x100, 0);
+        put_block(&mut mem, 0x6100, 0x9008, 0x100, 0);
+        let found = segments(&mem).unwrap().segments;
+        assert_eq!(found.iter().map(|s| s.id).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn no_code_in_any_file_is_no_segments() {
+        let mut mem = memory(0x1000);
+        with_application(&mut mem, "Finder");
+        put_map(&mut mem, 0x1000, 0x2000, 0, &[(b"MENU", &[(1, 0x6000)])]);
+        assert_eq!(segments(&mem).unwrap().segments, vec![]);
+        // And maps that can't be read aren't taken for none
+        assert_eq!(segments(&memory(0x1000)), None);
     }
 
     #[test]
