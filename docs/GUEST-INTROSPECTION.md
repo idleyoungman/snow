@@ -110,7 +110,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
 | `wait_for` | Runs until a window, or an item in one, is as asked for: see [Waiting for a condition](#waiting-for-a-condition). |
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
-| `choose_menu` | A menu item by name, `apple` for the Apple menu. |
+| `choose_menu` | A menu item by name, `apple` for the Apple menu; with `subitem`, an item of the hierarchical menu it opens: see [Hierarchical menus](#hierarchical-menus). |
 | `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
 | `type_text`, `key` | Text on a US keyboard; a key with modifiers. |
 | `screenshot`, `run` | The screen as a PNG; run for some cycles. |
@@ -773,6 +773,8 @@ that `state` reads:
 - File/Save Report, which writes the state as text to the file "LoopTest Report" at the top of the
   volume and flushes the volume (`FlushVol`): see [Getting results out](#getting-results-out);
 - About: an alert;
+- Test/Steps opens a hierarchical menu (Add 10, Add 100, Add 1000): see
+  [Hierarchical menus](#hierarchical-menus).
 - Test/Serial Report `printf`s the same text, which `serial_stdio.c` puts on the modem port; Test/Exit 3
   calls `exit(3)`, and the program's end writes `EXIT <n>` there: see [Output and exit status over the serial port](#output-and-exit-status-over-the-serial-port);
 - a Test menu to make it fail: "Illegal Instruction" (an `illegal` instruction), "Hang" (a loop
@@ -827,6 +829,33 @@ Its Test menu showed what failures look like, and led to [Why a wait times out](
 
 Not tried: dragging the window, Cmd-R and Cmd-comma, the Edit menu, the close box, desk
 accessories, and a system error that does show a bomb.
+
+## Hierarchical menus
+
+`state` lists a menu's hierarchical menus under `submenus` (`id`, `title`, `items`), and an item that
+opens one has `submenu: true` (its ID is in the item, the mark byte of a menu item whose key
+equivalent is `$1B`). `choose_menu` takes an optional `subitem`: it pulls down the menu, moves to
+`item`, waits for the submenu to open beside it, moves the mouse to `subitem` in one step (so that it
+doesn't cross the parent's other items and close the submenu), waits for it to be highlighted, and
+releases. If anything fails, the mouse goes to a corner of the screen before it is released, so that
+nothing is chosen by accident (releasing on `Hang` after "doesn't open a submenu" chose `Hang` before
+this).
+
+Where they are: the Menu Manager keeps them in the menu list after the menu bar's own entries. The
+list's `lastMenu` says where the menu bar's end, and the block's size where the list does. System 7
+leaves one entry that is not a menu (a word and zeros) before the first, so an entry that can't be
+read as a menu is passed over rather than ending the list. A submenu that is pulled down is found
+among the menus pulled down by its place in the list, and has its bounds and the item under the mouse
+as a menu of the bar does.
+
+Checked live with LoopTest's Test/Steps (Add 10, Add 100, Add 1000, a submenu with ID 140 that
+`InsertMenu(.., -1)` registers, and `SetItemCmd(.., hMenuCmd)` and `SetItemMark(.., 140)` on its
+parent item): `choose_menu` Test/Steps/Add 100 made `gCount` 100, and Add 1000 then 1100. The
+Finder's own menus have none in the list: its Apple menu's submenus (Recent Applications and the
+others) are made when the menu is pulled down, so `submenus` is empty for it until then, and
+`submenu: true` is all `state` says of them. Not done: pop-up menus (a control's menu, which isn't in
+the list), a submenu of a submenu (not tried), and the items of a submenu whose items differ in
+height (the place of an item isn't known then).
 
 ## Why a wait times out
 
@@ -1074,8 +1103,8 @@ rest is coverage that can grow as programs need it.
   `SystemExtension` booted, and whether it ran couldn't be told.
 
 **Reading the UI**
-- Not read yet: TextEdit fields outside dialogs, List Manager lists, and hierarchical and pop-up
-  menus.
+- Not read yet: TextEdit fields outside dialogs, List Manager lists, and pop-up menus (hierarchical
+  menus are: [Hierarchical menus](#hierarchical-menus)).
 - No capture of QuickDraw text or graphics. The Retro68 console's text, `Raytracer`'s "pps" box
   and the shapes in `WDEFShell`'s window show only in a `screenshot`. It matters for programs we
   don't control; one of our own can keep its status in a dialog item or a file.
@@ -1110,6 +1139,6 @@ In rough order:
 3. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): a document, a System 6 disk.
-4. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
+4. **More of the UI:** pop-up menus, List Manager lists such as the Standard File
    dialog's file list, and TextEdit fields outside dialogs. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
    content no Toolbox structure describes.

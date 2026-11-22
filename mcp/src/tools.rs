@@ -87,8 +87,12 @@ impl Server {
             "wait_idle" => self.wait_idle(args),
             "choose_menu" => {
                 let (menu, item) = (str_arg(args, "menu")?, str_arg(args, "item")?);
-                self.driver()?.choose_menu(menu, item)?;
-                Ok(ToolResult::text(format!("chose {menu}/{item}")))
+                let subitem = opt_str(args, "subitem");
+                self.driver()?.choose_menu(menu, item, subitem)?;
+                Ok(ToolResult::text(match subitem {
+                    Some(subitem) => format!("chose {menu}/{item}/{subitem}"),
+                    None => format!("chose {menu}/{item}"),
+                }))
             }
             "click" => {
                 let (x, y) = (coordinate(args, "x")?, coordinate(args, "y")?);
@@ -1477,6 +1481,8 @@ fn specs() -> Vec<ToolSpec> {
             name: "choose_menu",
             description: "Chooses a menu item with the mouse, by name: menu \"apple\" for the Apple menu, \
                 or a title such as \"File\"; the item is its text, such as \"Shut Down\". \
+                For an item that opens a hierarchical menu (`state` shows it with `submenu`, and the \
+                menu itself under `submenus`), `subitem` is the item to choose in that. \
                 The menus are those of the process that is running, which is the frontmost one unless a \
                 background process happens to be running: check state if a menu isn't found. \
                 Follow it with wait_idle.".into(),
@@ -1484,6 +1490,7 @@ fn specs() -> Vec<ToolSpec> {
                 &json!({
                     "menu": {"type": "string"},
                     "item": {"type": "string"},
+                    "subitem": {"type": "string", "description": "An item of the hierarchical menu that `item` opens"},
                 }),
                 &["menu", "item"],
             ),

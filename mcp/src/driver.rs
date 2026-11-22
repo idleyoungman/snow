@@ -940,21 +940,34 @@ impl Driver {
 
     /// Chooses an item of a menu with the mouse. The menu is "apple" for the
     /// Apple menu, and the item's text is matched without trailing spaces.
-    pub fn choose_menu(&mut self, title: &str, item: &str) -> Result<()> {
+    /// With `subitem`, the item opens a hierarchical menu, and it is the item
+    /// of that that is chosen.
+    pub fn choose_menu(&mut self, title: &str, item: &str, subitem: Option<&str>) -> Result<()> {
         const BUDGET: u64 = 500_000_000;
         let bar = self.menu_bar(None, BUDGET)?;
         let menu = find_menu(&bar, title)?;
         self.move_mouse_to(menu.title_bounds)?;
         self.mouse_button(true)?;
-        let result = self.pick_item(title, item);
-        // Whatever happened, don't leave the button down
+        let result = self
+            .pick_item(title, item)
+            .and_then(|submenu| match subitem {
+                Some(subitem) => self.pick_subitem(title, item, submenu, subitem),
+                None => Ok(()),
+            });
+        // Whatever happened, don't leave the button down. After a failure the
+        // mouse may be on an item, which releasing it there would choose: it
+        // goes to a corner of the screen, off every menu, first.
+        if result.is_err() {
+            let _ = self.move_mouse(630, 470);
+        }
         let released = self.mouse_button(false);
         result?;
         released
     }
 
-    /// With the button down on the title of a menu, moves to one of its items
-    fn pick_item(&mut self, title: &str, item: &str) -> Result<()> {
+    /// With the button down on the title of a menu, moves to one of its items.
+    /// Returns the ID of the hierarchical menu the item opens, if it does.
+    fn pick_item(&mut self, title: &str, item: &str) -> Result<Option<u8>> {
         let menu = self
             .until_menu(title, "to pull down", |m| m.open.is_some())?
             .1;
@@ -973,7 +986,67 @@ impl Driver {
         self.until_menu(title, "to highlight the item", |m| {
             m.items.iter().any(|i| i.number == number && i.highlighted)
         })?;
-        Ok(())
+        Ok(target.submenu)
+    }
+
+    /// With the mouse on an item that opens the hierarchical menu `submenu`,
+    /// waits for it to open and moves to one of its items. The mouse goes
+    /// there in one step, so that it doesn't cross the parent's other items
+    /// on the way and close it.
+    fn pick_subitem(
+        &mut self,
+        title: &str,
+        item: &str,
+        submenu: Option<u8>,
+        subitem: &str,
+    ) -> Result<()> {
+        let id = submenu.with_context(|| format!("{title}/{item} doesn't open a submenu"))?;
+        let id = i16::from(id);
+        let start = self.cycles();
+        let menu = loop {
+            // A read that fails is the Menu Manager mid-change: look again
+            if let Ok(bar) = self.menu_bar(None, 10_000_000) {
+                if let Some(m) = bar.submenus.iter().find(|m| m.id == id && m.open.is_some()) {
+                    break m.clone();
+                }
+            }
+            if self.cycles() - start > 500_000_000 {
+                return Err(Timeout(format!("the submenu of {title}/{item} didn't open")).into());
+            }
+            self.run(1_000_000)?;
+        };
+        let number = find_item_number(&menu, subitem).with_context(|| {
+            format!(
+                "no item {subitem} in {title}/{item}; it has {:?}",
+                item_texts(&menu)
+            )
+        })?;
+        let target = &menu.items[number as usize - 1];
+        if !target.enabled {
+            bail!("{title}/{item}/{subitem} is disabled");
+        }
+        let bounds = target.bounds.with_context(|| {
+            format!(
+                "the place of {subitem} in {title}/{item} isn't known: its items differ in height"
+            )
+        })?;
+        self.move_mouse_to(bounds)?;
+        let start = self.cycles();
+        loop {
+            if let Ok(bar) = self.menu_bar(None, 10_000_000) {
+                let highlighted =
+                    bar.submenus.iter().find(|m| m.id == id).is_some_and(|m| {
+                        m.items.iter().any(|i| i.number == number && i.highlighted)
+                    });
+                if highlighted {
+                    return Ok(());
+                }
+            }
+            if self.cycles() - start > 500_000_000 {
+                return Err(Timeout(format!("{subitem} wasn't highlighted")).into());
+            }
+            self.run(1_000_000)?;
+        }
     }
 
     /// Items of different heights have no known position: walk down the menu
@@ -1380,6 +1453,7 @@ mod tests {
     #[test]
     fn the_apple_menu_by_name() {
         let bar = MenuBar {
+            submenus: vec![],
             application: None,
             height: 20,
             menus: vec![Menu {

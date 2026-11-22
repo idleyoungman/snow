@@ -87,17 +87,24 @@ pub struct MenuBar {
     pub height: i16,
     /// Left to right
     pub menus: Vec<Menu>,
+    /// The hierarchical menus, which the items with a `submenu` open: `id` is
+    /// the ID those items name. They have no place in the menu bar, so their
+    /// `title_bounds` are empty.
+    pub submenus: Vec<Menu>,
 }
 
 impl MenuBar {
     /// Whether a menu is pulled down, as while the user chooses from it
     pub fn is_open(&self) -> bool {
-        self.menus.iter().any(|m| m.open.is_some())
+        self.menus
+            .iter()
+            .chain(&self.submenus)
+            .any(|m| m.open.is_some())
     }
 }
 
 /// Field offsets of the menu list: a header, then an entry for each menu of
-/// the menu bar, then the hierarchical and pop-up menus (not read)
+/// the menu bar, then the hierarchical menus
 mod menu_list {
     use crate::bus::Address;
 
@@ -182,15 +189,15 @@ const MAX_MENU_INFO: u32 = 64 * 1024;
 ///
 /// `read` reads a byte of memory at a logical address. Returns `None` if
 /// anything the menu list refers to can't be read, or if it doesn't hold
-/// together. Hierarchical and pop-up menus aren't read.
+/// together. Pop-up menus aren't read.
 pub fn read_menu_bar(read: impl FnMut(Address) -> Option<u8>) -> Option<MenuBar> {
     use menu_list::*;
 
     let mut guest = Guest::new(read)?;
     let application = guest.application()?;
     let height = guest.i16(lowmem::MBAR_HEIGHT)?;
-    let list = guest.ptr(lowmem::MENU_LIST)?;
-    let list = guest.deref(list)?;
+    let list_handle = guest.ptr(lowmem::MENU_LIST)?;
+    let list = guest.deref(list_handle)?;
 
     let last_menu = guest.u16(list.wrapping_add(LAST_MENU))?;
     let last_right = guest.i16(list.wrapping_add(LAST_RIGHT))?;
@@ -233,6 +240,36 @@ pub fn read_menu_bar(read: impl FnMut(Address) -> Option<u8>) -> Option<MenuBar>
         menus.push(parse_menu(handle, &info, title_bounds)?);
     }
 
+    // The hierarchical menus are the entries after the menu bar's, to the end
+    // of the list, whose size is the size of its block. A menu that can't be
+    // read is not one, and is passed over.
+    let list_size = guest.handle_size(list_handle).unwrap_or(0);
+    let mut submenus: Vec<Menu> = Vec::new();
+    // Where each is in the menu list, to find it among the menus pulled down
+    let mut submenu_entries: Vec<Address> = Vec::new();
+    for i in count..MAX_MENUS {
+        let entry = FIRST_ENTRY + i * ENTRY_LEN;
+        if entry + ENTRY_LEN > list_size {
+            break;
+        }
+        // An entry that isn't a menu is skipped: System 7 leaves one (a word
+        // that is a count, and zeros) before the first of the hierarchical menus
+        let Some(menu) = guest
+            .ptr(list.wrapping_add(entry))
+            .filter(|&h| h != 0)
+            .and_then(|handle| {
+                let info = guest.handle_bytes(handle, MAX_MENU_INFO)?;
+                parse_menu(handle, &info, Rect::default())
+            })
+        else {
+            continue;
+        };
+        if !submenus.iter().any(|m| m.id == menu.id) {
+            submenus.push(menu);
+            submenu_entries.push(entry);
+        }
+    }
+
     let (open, item_rect) = read_open_menus(&mut guest)?;
     // The menu and item under the mouse
     let under_mouse = (
@@ -241,13 +278,20 @@ pub fn read_menu_bar(read: impl FnMut(Address) -> Option<u8>) -> Option<MenuBar>
     );
     let deepest = open.last().map(|o| o.list_offset);
     for open in &open {
-        // Menus pulled down out of the hierarchical part of the list aren't
-        // read
         if open.list_offset < FIRST_ENTRY || open.list_offset % ENTRY_LEN != 0 {
             continue;
         }
         let index = (open.list_offset - FIRST_ENTRY) / ENTRY_LEN;
-        let Some(menu) = menus.get_mut(index as usize) else {
+        // One of the menu bar's, or a hierarchical menu: a submenu pulled down
+        let menu = if index < count {
+            menus.get_mut(index as usize)
+        } else {
+            submenu_entries
+                .iter()
+                .position(|&entry| entry == open.list_offset)
+                .and_then(|at| submenus.get_mut(at))
+        };
+        let Some(menu) = menu else {
             continue;
         };
         let info = guest.deref(menu.handle)?;
@@ -281,6 +325,7 @@ pub fn read_menu_bar(read: impl FnMut(Address) -> Option<u8>) -> Option<MenuBar>
         application,
         height,
         menus,
+        submenus,
     })
 }
 
@@ -689,6 +734,92 @@ mod tests {
         // Only the item under the mouse has bounds, saved by the menu bar
         // definition
         assert_eq!(bounds, vec![None, None, Some(rect(52, 40, 68, 150)), None]);
+    }
+
+    /// The File menu pulled down, with its submenu "Sharing" (ID 200) pulled
+    /// down beside it, the mouse on the submenu's second item. The menu list
+    /// has, after its two menus, the placeholder System 7 leaves and then the
+    /// submenu.
+    fn submenu_memory() -> Memory {
+        let mut mem = open_memory();
+        let mut list = Vec::new();
+        list.extend_from_slice(&12_u16.to_be_bytes());
+        list.extend_from_slice(&80_i16.to_be_bytes());
+        list.extend_from_slice(&[0, 0]);
+        list.extend_from_slice(&0x1004_u32.to_be_bytes());
+        list.extend_from_slice(&10_i16.to_be_bytes());
+        list.extend_from_slice(&0x1008_u32.to_be_bytes());
+        list.extend_from_slice(&40_i16.to_be_bytes());
+        // Not a menu: a word and zeros
+        list.extend_from_slice(&[0, 6, 0, 0, 0, 0]);
+        list.extend_from_slice(&0x100C_u32.to_be_bytes());
+        list.extend_from_slice(&0_i16.to_be_bytes());
+        put_block(&mut mem, 0x1000, 0x2000, &list);
+        let sharing = menu_info(
+            200,
+            0b111,
+            b"Sharing",
+            &[(b"Add", [0; 4]), (b"Remove", [0; 4])],
+        );
+        put_block(&mut mem, 0x100C, 0x5000, &sharing);
+        // Two menus pulled down: the File menu, then the submenu, which is the
+        // entry at offset 24 of the list
+        let mut save = vec![0; 84];
+        save[0..2].copy_from_slice(&56_u16.to_be_bytes());
+        for (i, v) in [52_i16, 150, 68, 230].iter().enumerate() {
+            save[6 + 2 * i..8 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        for (i, v) in [20_i16, 40, 84, 150].iter().enumerate() {
+            save[28 + 2 * i..30 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        save[42..44].copy_from_slice(&12_u16.to_be_bytes());
+        save[48..50].copy_from_slice(&20_i16.to_be_bytes());
+        for (i, v) in [30_i16, 150, 60, 230].iter().enumerate() {
+            save[56 + 2 * i..58 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        save[70..72].copy_from_slice(&24_u16.to_be_bytes());
+        save[76..78].copy_from_slice(&30_i16.to_be_bytes());
+        put_block(&mut mem, 0x1020, 0x8000, &save);
+        // The mouse is on the submenu's second item
+        put(&mut mem, 0x0B54, &[0, 200, 0, 2]);
+        mem
+    }
+
+    #[test]
+    fn hierarchical_menus_follow_the_menu_bars() {
+        let mut mem = submenu_memory();
+        // Nothing pulled down: no menu is open, and the submenu is read
+        put(&mut mem, 0x0B5C, &[0; 4]);
+        let bar = menu_bar(&mem).unwrap();
+        assert_eq!(bar.menus.len(), 2);
+        assert_eq!(bar.submenus.len(), 1);
+        let sharing = &bar.submenus[0];
+        assert_eq!(
+            (sharing.id, sharing.title.as_deref()),
+            (200, Some("Sharing"))
+        );
+        assert_eq!(
+            sharing
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Add", "Remove"]
+        );
+        assert!(!bar.is_open());
+    }
+
+    #[test]
+    fn a_submenu_pulled_down_has_its_bounds_and_item_under_the_mouse() {
+        let bar = menu_bar(&submenu_memory()).unwrap();
+        assert!(bar.is_open());
+        assert_eq!(bar.menus[1].open, Some(rect(20, 40, 84, 150)));
+        let sharing = &bar.submenus[0];
+        assert_eq!(sharing.open, Some(rect(30, 150, 60, 230)));
+        assert!(!sharing.items[0].highlighted);
+        assert!(sharing.items[1].highlighted);
+        // The item under the mouse has its bounds from the menu bar's state
+        assert_eq!(sharing.items[1].bounds, Some(rect(52, 150, 68, 230)));
     }
 
     #[test]

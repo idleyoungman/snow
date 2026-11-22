@@ -18,6 +18,7 @@
  *    the modem port; the program's end writes the line "EXIT 0" there, and
  *    Test/Exit 3 ends it with "EXIT 3": output and exit status without a file
  *    (the `serial` tool reads them)
+ *  - Test/Steps: a hierarchical menu, Add 10, Add 100 and Add 1000
  *  - Test menu: Illegal Instruction, Bus Error and Address Error (system
  *    errors), and Hang (a loop that never asks for an event), to see how the
  *    loop shows a failure
@@ -50,6 +51,8 @@ enum {
     kFileMenu = 129,
     kEditMenu = 130,
     kTestMenu = 131,
+    /* The hierarchical menu of the Test menu's "Steps" item */
+    kStepsMenu = 140,
 
     kAboutAlert = 129,
     kSettingsDialog = 130,
@@ -251,6 +254,11 @@ static void DoMenu(long choice)
     case kEditMenu:
         SystemEdit(item - 1);
         break;
+    case kStepsMenu:
+        /* Add 10, 100 or 1000 to the count */
+        gCount += item == 1 ? 10 : item == 2 ? 100 : 1000;
+        ShowState();
+        break;
     case kTestMenu:
         if (item == 1)
             __asm__ volatile("illegal");
@@ -330,6 +338,7 @@ static void MakeMenus(void)
     MenuHandle file = NewMenu(kFileMenu, "\pFile");
     MenuHandle edit = NewMenu(kEditMenu, "\pEdit");
     MenuHandle test = NewMenu(kTestMenu, "\pTest");
+    MenuHandle steps;
 
     AppendMenu(apple, "\pAbout LoopTest...;(-");
     AppendResMenu(apple, 'DRVR');
@@ -338,8 +347,15 @@ static void MakeMenus(void)
     InsertMenu(apple, 0);
     InsertMenu(file, 0);
     InsertMenu(edit, 0);
-    AppendMenu(test, "\pIllegal Instruction;Hang;Bus Error;Address Error;Serial Report;Exit 3");
+    AppendMenu(test, "\pIllegal Instruction;Hang;Bus Error;Address Error;Serial Report;Exit 3;Steps");
     InsertMenu(test, 0);
+    /* A hierarchical menu: the item "Steps" opens it, by the menu ID kept in
+       its mark, and the Menu Manager is told of it with InsertMenu(.., -1) */
+    steps = NewMenu(kStepsMenu, "\pSteps");
+    AppendMenu(steps, "\pAdd 10;Add 100;Add 1000");
+    InsertMenu(steps, -1);
+    SetItemCmd(test, 7, hMenuCmd);
+    SetItemMark(test, 7, kStepsMenu);
     DrawMenuBar();
 }
 

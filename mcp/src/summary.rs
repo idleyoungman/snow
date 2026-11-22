@@ -173,7 +173,21 @@ fn item_kind(kind: DialogItemKind) -> String {
 /// The menus left to right
 pub fn menus(bar: &MenuBar) -> Value {
     let menus: Vec<Value> = bar.menus.iter().map(menu).collect();
-    json!({"application": bar.application, "menus": menus})
+    let mut o = json!({"application": bar.application, "menus": menus});
+    if !bar.submenus.is_empty() {
+        // The items with `submenu` open these, by their ID
+        let submenus: Vec<Value> = bar
+            .submenus
+            .iter()
+            .map(|m| {
+                let mut v = menu(m);
+                v["id"] = json!(m.id);
+                v
+            })
+            .collect();
+        o["submenus"] = json!(submenus);
+    }
+    o
 }
 
 fn menu(m: &Menu) -> Value {
