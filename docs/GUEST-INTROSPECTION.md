@@ -293,7 +293,8 @@ each test removes its own folder when it ends.
 
 Not done, in rough order of what a development loop would want next:
 - **Output and exit status** as LaunchAPPL gives them, over its serial protocol, which wants
-  `LaunchAPPLServer` in the guest and a host end for Snow's serial bridge.
+  `LaunchAPPLServer` in the guest and a host end for Snow's serial bridge. (A program that writes to
+  the modem port itself has them already: [serial](#output-and-exit-status-over-the-serial-port).)
 - A launch of other kinds: a document opened with the program, a System 6 disk (no Startup Items:
   put the program at the root and start it by name).
 
@@ -375,7 +376,7 @@ program of more than 800K, another screen size or system version (for Force Quit
 
 ## The debugger
 
-Six tools look into the CPU and stop it. The guest is paused between calls, so what they read is
+Nine tools look into the CPU, change it, and stop it. The guest is paused between calls, so what they read is
 exact, and nothing runs until a call that waits for the guest (`run`, `wait_idle`, `wait_for`, an
 input) lets time pass.
 
@@ -383,13 +384,16 @@ input) lets time pass.
 |---|---|
 | `registers` | PC, SR with its flags, mode and interrupt mask, D0-D7, A0-A7 (A7 is the stack pointer in use), USP, ISP, MSP and VBR, as hex; and whether the CPU is stopped |
 | `memory` | A hex dump of memory as the CPU sees it (logical addresses), `??` for what can't be read; at most 4 KB |
+| `write_memory`, `write_register` | Patch memory (hex bytes at an address), and set a register (`pc`, `sr`, `d0`-`d7`, `a0`-`a7`, `usp`, `isp`, `vbr`) |
 | `disassemble` | Instructions from an address (the PC by default), with the system call an A-line trap makes (`; _NewWindow`) |
-| `breakpoint` | Set, clear, clear all, or list. Kinds: `exec`, `read`, `write`, `access`, `exception`, `crash`, `trap`, `interrupt` |
+| `breakpoint` | Set, clear, clear all, or list. Kinds: `exec`, `read`, `write`, `access`, `exception`, `crash`, `trap`, `interrupt`; with a `condition` and a `skip` |
 | `cpu` | `halt`, `resume`, `step`, `step_over`, `step_out` |
 | `trap_history` | `start`, `stop`, `read`: the system calls the program made, by name, with the PC they were called from and the cycle |
+| `instruction_history` | `start`, `stop`, `read`: the last instructions the CPU ran, disassembled, with branches marked taken or not |
 
 An address is `$hex`, `0xhex` or decimal, or a register (`pc`, `sp`, `a0`-`a7`, `d0`-`d7`, `usp`,
-`isp`, `vbr`), with `+` or `-` an offset: `sp`, `a0+4`, `pc-$10`.
+`isp`, `vbr`), or the name of a function or global of the program, or a line of its source
+(`looptest.c:94`), with `+` or `-` an offset: `sp`, `a0+4`, `pc-$10`, `gCount`. See [Symbols](#symbols).
 
 **When the CPU stops.** A breakpoint stops it. Every call that waits for the guest then fails, at
 once, with a report (`Halted` in `mcp/src/driver.rs`, `stop_report` in `mcp/src/debug.rs`): why and
@@ -491,7 +495,8 @@ ShowState if [gCount] == 3` let two Increment clicks through and stopped on the 
 let one by. The guard lives in the driver, not the core, so it isn't in a saved state.
 
 Not done: breakpoints
-that survive `load_state` (a restored Mac has the ones in its state; not checked), other CPUs'
+that survive `load_state` (a restored Mac has the ones in its state, but not their conditions, which
+the driver keeps; not checked), other CPUs'
 exception frames than the 68040's (the frame is read as SR, PC, and a word: the 68000's group 0
 frames have more before them), and a system error that shows a bomb.
 
@@ -639,8 +644,7 @@ caller of `_SetWTitle` with its line. 117 tests in the MCP crate (10 for the lin
 the symbol table, 3 for lines in the debugger's vocabulary, and the ELF reader's), 2 more that are
 opt-in.
 
-Not done: the text of the source line (the file's path is known: reading it would show
-`233: __asm__ volatile("illegal");`), the file's column and the inlined-function information of the
+Not done: the file's column and the inlined-function information of the
 DWARF, lines for the C library's units whose names were dropped, and a source line for a program
 without `-g`.
 
@@ -999,9 +1003,10 @@ rest is coverage that can grow as programs need it.
 - Exit status and program output come only from a program that writes them: to the modem port
   ([serial](#output-and-exit-status-over-the-serial-port)), or to a file it flushes
   ([Getting results out](#getting-results-out)). A file it doesn't flush may not be on the disk.
-- The debugger reads and writes, traces and has breakpoint conditions, but a condition can't read a
-  variable by its type (only bytes, words and longs). See [The debugger](#the-debugger). Names
-  for a program's code are: [Symbols](#symbols).
+- The debugger reads, writes, traces and stops on conditions ([The debugger](#the-debugger)), and
+  knows a program's functions, globals and source lines ([Symbols](#symbols)). A condition reads
+  bytes, words and longs, not a variable by its type; a global needs a multi-segment program; and
+  the System's and the ROM's routines have no names.
 
 **Deploy and launch**
 - Only one program of our own has been deployed, [LoopTest](#looptest-a-program-of-our-own). One
@@ -1049,11 +1054,12 @@ In rough order:
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **More tools for the control surface.** A Retro68 console on the serial port, so that `printf` needs no code in the program. `snow-drive` could
+3. **More tools for the control surface.** A Retro68 console on the serial port, so that `printf`
+   needs no code in the program. `snow-drive` could
    become a thin command-line client of the crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
-   the items under [The deploy loop](#the-deploy-loop): output and exit status.
+   the items under [The deploy loop](#the-deploy-loop): a document, a System 6 disk.
 5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, and TextEdit fields outside dialogs. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
    content no Toolbox structure describes.
