@@ -354,6 +354,8 @@ static void MakeMenus(void)
     steps = NewMenu(kStepsMenu, "\pSteps");
     AppendMenu(steps, "\pAdd 10;Add 100;Add 1000");
     InsertMenu(steps, -1);
+    /* An icon on "Add 100" makes that item taller than the others */
+    SetItemIcon(steps, 2, 1);
     SetItemCmd(test, 7, hMenuCmd);
     SetItemMark(test, 7, kStepsMenu);
     DrawMenuBar();

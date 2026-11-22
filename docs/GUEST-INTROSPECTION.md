@@ -773,7 +773,8 @@ that `state` reads:
 - File/Save Report, which writes the state as text to the file "LoopTest Report" at the top of the
   volume and flushes the volume (`FlushVol`): see [Getting results out](#getting-results-out);
 - About: an alert;
-- Test/Steps opens a hierarchical menu (Add 10, Add 100, Add 1000): see
+- Test/Steps opens a hierarchical menu (Add 10, Add 100, Add 1000, the second with an icon so that
+  the items differ in height): see
   [Hierarchical menus](#hierarchical-menus).
 - Test/Serial Report `printf`s the same text, which `serial_stdio.c` puts on the modem port; Test/Exit 3
   calls `exit(3)`, and the program's end writes `EXIT <n>` there: see [Output and exit status over the serial port](#output-and-exit-status-over-the-serial-port);
@@ -864,9 +865,19 @@ definition saves for a menu pulled down, which is 0 for this submenu while the s
 y 214 to 294, so the mouse went to y 64 and closed it. A top that can't be the first item's (the menu
 from there doesn't reach the bottom of what is shown) is replaced by the top of the menu, which is
 where an unscrolled menu's first item is. A scrolled menu, whose top is above the menu's, keeps its
-own. Not done: pop-up menus (a control's menu, which isn't in
-the list), a submenu of a submenu (not tried), and the items of a submenu whose items differ in
-height (the place of an item isn't known then).
+own.
+
+A submenu whose items differ in height has no known place for them, as a menu with icons doesn't:
+`choose_menu` walks down it, one pixel row at a time from the top of the menu, until the item
+wanted is the one the Menu Manager says is under the mouse (the same walk as for the Apple menu,
+`walk_to_item`, which now works on either a menu of the bar or a hierarchical menu by ID, `MenuRef`).
+Checked live by giving LoopTest's "Add 100" an icon (`ICON` 257, 32 by 32, `SetItemIcon`), which
+makes it taller than the others: every item of Steps was then walked to (the debug log, with
+`RUST_LOG=snow_mcp=debug`, says "walking down Test/Steps to item 3"), and Add 1000, Add 100 and Add
+10 gave `gCount` 1000, 1100 and 1110.
+
+Not done: pop-up menus (a control's menu, which isn't in the list) and a submenu of a submenu (not
+tried).
 
 ## Why a wait times out
 

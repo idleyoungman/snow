@@ -981,7 +981,7 @@ impl Driver {
         let open = menu.open.context("the menu isn't open")?;
         match target.bounds {
             Some(bounds) => self.move_mouse_to(bounds)?,
-            None => self.walk_to_item(title, number, open)?,
+            None => self.walk_to_item(&MenuRef::Bar(title), title, number, open)?,
         }
         self.until_menu(title, "to highlight the item", |m| {
             m.items.iter().any(|i| i.number == number && i.highlighted)
@@ -1025,12 +1025,15 @@ impl Driver {
         if !target.enabled {
             bail!("{title}/{item}/{subitem} is disabled");
         }
-        let bounds = target.bounds.with_context(|| {
-            format!(
-                "the place of {subitem} in {title}/{item} isn't known: its items differ in height"
-            )
-        })?;
-        self.move_mouse_to(bounds)?;
+        match target.bounds {
+            Some(bounds) => self.move_mouse_to(bounds)?,
+            // Items of different heights have no known position: walk down
+            None => {
+                let open = menu.open.context("the submenu isn't open")?;
+                let label = format!("{title}/{item}");
+                self.walk_to_item(&MenuRef::Sub(id), &label, number, open)?;
+            }
+        }
         let start = self.cycles();
         let mut last = None;
         loop {
@@ -1051,7 +1054,8 @@ impl Driver {
             }
             if self.cycles() - start > 500_000_000 {
                 return Err(Timeout(format!(
-                    "{subitem} wasn't highlighted: the mouse went to {bounds:?}, the submenu had been open at {:?}, and now it is {}",
+                    "{subitem} wasn't highlighted: the mouse went to {:?}, the submenu had been open at {:?}, and now it is {}",
+                    target.bounds,
                     menu.open,
                     last.as_deref().unwrap_or("not in the menu list")
                 ))
@@ -1063,7 +1067,14 @@ impl Driver {
 
     /// Items of different heights have no known position: walk down the menu
     /// until the item is under the mouse
-    fn walk_to_item(&mut self, title: &str, number: i16, open: Rect) -> Result<()> {
+    fn walk_to_item(
+        &mut self,
+        which: &MenuRef,
+        title: &str,
+        number: i16,
+        open: Rect,
+    ) -> Result<()> {
+        log::debug!("walking down {title} to item {number}: its place isn't known");
         let x = ((i32::from(open.left) + i32::from(open.right)) / 2) as u16;
         let mut y = open.top + 1;
         let start = self.cycles();
@@ -1076,7 +1087,7 @@ impl Driver {
             let Ok(bar) = self.menu_bar(None, 10_000_000) else {
                 continue;
             };
-            let Ok(menu) = find_menu(&bar, title) else {
+            let Some(menu) = which.find(&bar) else {
                 continue;
             };
             match menu.items.iter().find(|i| i.highlighted) {
@@ -1150,6 +1161,22 @@ fn center(r: Rect) -> (u16, u16) {
     let x = (i32::from(r.left) + i32::from(r.right)) / 2;
     let y = (i32::from(r.top) + i32::from(r.bottom)) / 2;
     (x.max(0) as u16, y.max(0) as u16)
+}
+
+/// A menu to look for in the menu bar as it is read again and again: one of the
+/// bar's by title, or a hierarchical menu by ID
+enum MenuRef<'a> {
+    Bar(&'a str),
+    Sub(i16),
+}
+
+impl MenuRef<'_> {
+    fn find<'b>(&self, bar: &'b MenuBar) -> Option<&'b Menu> {
+        match self {
+            Self::Bar(title) => find_menu(bar, title).ok(),
+            Self::Sub(id) => bar.submenus.iter().find(|m| m.id == *id),
+        }
+    }
 }
 
 fn find_menu<'a>(bar: &'a MenuBar, title: &str) -> Result<&'a Menu> {
