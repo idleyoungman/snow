@@ -124,6 +124,9 @@ pub struct BootConfig {
     /// The SCSI ID of a DaynaPORT Ethernet adapter, linked to the userland
     /// NAT, if the Mac has one
     pub ethernet_scsi_id: Option<usize>,
+    /// A pcap file for the adapter to write every frame it sends and
+    /// receives to, from the first one; it is not overwritten
+    pub ethernet_capture: Option<PathBuf>,
 }
 
 /// The latest answer to each kind of read, `Some(None)` if the guest couldn't
@@ -215,6 +218,12 @@ impl Driver {
             let tx = emu.create_cmd_sender();
             tx.send(EmulatorCommand::ScsiAttachEthernet(id))?;
             tx.send(EmulatorCommand::EthernetSetLink(id, EthernetLinkType::NAT))?;
+            if let Some(capture) = &config.ethernet_capture {
+                if capture.exists() {
+                    bail!("{capture:?} exists: a capture is written to a new file");
+                }
+                tx.send(EmulatorCommand::EthernetStartCapture(id, capture.clone()))?;
+            }
         }
         Self::running(
             emu,

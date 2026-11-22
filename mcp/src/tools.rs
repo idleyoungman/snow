@@ -184,7 +184,11 @@ impl Server {
                         .context("ethernet_scsi_id is a SCSI ID, 0 to 6")
                 })
                 .transpose()?,
+            ethernet_capture: opt_str(args, "ethernet_capture").map(PathBuf::from),
         };
+        if config.ethernet_capture.is_some() && config.ethernet_scsi_id.is_none() {
+            bail!("ethernet_capture needs ethernet_scsi_id: there is no adapter to capture");
+        }
         let model = self.start(&config)?;
         // Whatever program the symbols were for isn't known to be there
         self.symbols = None;
@@ -224,6 +228,7 @@ impl Server {
             pram: deployed.pram.clone(),
             ram_mb: ram_mb(args),
             ethernet_scsi_id: None,
+            ethernet_capture: None,
         };
         self.start(&config)?;
         let mut report = Map::new();
@@ -1238,6 +1243,8 @@ fn specs() -> Vec<ToolSpec> {
                     "ethernet_scsi_id": {"type": "integer", "description": "Attach a DaynaPORT SCSI/Link Ethernet \
                         adapter at this SCSI ID (not one a disk is at; the Dayna drivers are found at 3), linked to \
                         Snow's userland NAT: a gateway at 10.0.0.1 that does TCP and UDP, not ping"},
+                    "ethernet_capture": {"type": "string", "description": "Write every frame the adapter sends and \
+                        receives to this new pcap file (needs ethernet_scsi_id; an existing file is an error)"},
                 }),
                 &["rom", "disks"],
             ),
@@ -1859,6 +1866,20 @@ mod tests {
             panic!()
         };
         assert!(t.contains("ethernet_scsi_id"), "{t}");
+    }
+
+    #[test]
+    fn boot_captures_only_with_an_adapter() {
+        let mut server = Server::default();
+        let r = server.call(
+            "boot",
+            &json!({"rom": "r.bin", "disks": ["/x/runs/disk.img"], "ethernet_capture": "/x/runs/net.pcap"}),
+        );
+        assert!(r.is_error);
+        let Content::Text(t) = &r.content[0] else {
+            panic!()
+        };
+        assert!(t.contains("needs ethernet_scsi_id"), "{t}");
     }
 
     #[test]
