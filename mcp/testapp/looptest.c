@@ -21,6 +21,8 @@
  *    (the `serial` tool reads them)
  *  - Test/Steps: a hierarchical menu, Add 10, Add 100 and Add 1000, and
  *    Small, a hierarchical menu of its own: Add 1, Add 2, Add 3
+ *  - keys without Command are counted (a key going down, and the auto-repeat
+ *    events of one held down), in gKeyDowns and gAutoKeys
  *  - Test menu: Illegal Instruction, Bus Error and Address Error (system
  *    errors), and Hang (a loop that never asks for an event), to see how the
  *    loop shows a failure
@@ -72,6 +74,9 @@ static WindowPtr gWindow;
 static ControlHandle gIncrement;
 static ControlHandle gDouble;
 static long gCount;
+/* Key events without Command: the key goes down, and the Event Manager repeats it
+   while it is held (autoKey) */
+static long gKeyDowns, gAutoKeys;
 static Str255 gName;
 static Boolean gShout;
 static Boolean gDone;
@@ -426,6 +431,10 @@ int main(void)
         case autoKey:
             if (e.modifiers & cmdKey)
                 DoMenu(MenuKey(e.message & charCodeMask));
+            else if (e.what == keyDown)
+                gKeyDowns++;
+            else
+                gAutoKeys++;
             break;
         case updateEvt:
             DrawContents((WindowPtr)e.message);

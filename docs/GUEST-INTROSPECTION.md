@@ -775,7 +775,8 @@ that `state` reads:
 - File/Save Report, which writes the state as text to the file "LoopTest Report" at the top of the
   volume and flushes the volume (`FlushVol`): see [Getting results out](#getting-results-out);
 - About: an alert;
-- A shift-click on Increment adds 10, to show a held modifier.
+- A shift-click on Increment adds 10, to show a held modifier. It counts the keys it is sent without
+  Command (`gKeyDowns`, and `gAutoKeys` for the repeats of one held down), for the same reason.
 - Test/Steps/Small is a hierarchical menu of Steps (Add 1, Add 2, Add 3), a submenu of a submenu.
 - Test/Steps opens a hierarchical menu (Add 10, Add 100, Add 1000, the second with an icon so that
   the items differ in height): see
@@ -1196,7 +1197,11 @@ rest is coverage that can grow as programs need it.
 - Mouse events in a drawing area that isn't a control haven't been tried. A key held down works:
   `key` `shift` with `action` `down`, then `click_item` on LoopTest's Increment, then `action` `up`
   made the count 11 (a shift-click adds 10) where a plain click made it 1, and the next plain click
-  12, so it was let go. What isn't tried is a key held long enough for the Event Manager's auto-repeat.
+  12, so it was let go. A key held long enough auto-repeats, as it does on a Mac: LoopTest counts the key events
+  without Command, and a plain `key` press made 1 `keyDown` and no `autoKey`, while `key` `a` down,
+  `run` 75M cycles (3 s of guest time) and up made one more `keyDown` and 27 `autoKey` events, which
+  is the Event Manager's repeat (a delay, then about ten a second here). So a program that acts on a
+  held key, a game's or a repeated arrow, sees what it would on real hardware.
   Dragging works with `mouse`: down on LoopTest's title bar at (200, 50), a few moves, up, and its
   window went from (40, 60) to (140, 160), as far as the mouse went.
 
