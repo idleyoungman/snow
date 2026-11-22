@@ -19,7 +19,8 @@
  *    the modem port; the program's end writes the line "EXIT 0" there, and
  *    Test/Exit 3 ends it with "EXIT 3": output and exit status without a file
  *    (the `serial` tool reads them)
- *  - Test/Steps: a hierarchical menu, Add 10, Add 100 and Add 1000
+ *  - Test/Steps: a hierarchical menu, Add 10, Add 100 and Add 1000, and
+ *    Small, a hierarchical menu of its own: Add 1, Add 2, Add 3
  *  - Test menu: Illegal Instruction, Bus Error and Address Error (system
  *    errors), and Hang (a loop that never asks for an event), to see how the
  *    loop shows a failure
@@ -54,6 +55,8 @@ enum {
     kTestMenu = 131,
     /* The hierarchical menu of the Test menu's "Steps" item */
     kStepsMenu = 140,
+    /* The hierarchical menu of the Steps menu's "Small" item: a submenu of a submenu */
+    kSmallMenu = 141,
 
     kAboutAlert = 129,
     kSettingsDialog = 130,
@@ -257,7 +260,14 @@ static void DoMenu(long choice)
         break;
     case kStepsMenu:
         /* Add 10, 100 or 1000 to the count */
-        gCount += item == 1 ? 10 : item == 2 ? 100 : 1000;
+        if (item <= 3) {
+            gCount += item == 1 ? 10 : item == 2 ? 100 : 1000;
+            ShowState();
+        }
+        break;
+    case kSmallMenu:
+        /* Add 1, 2 or 3 */
+        gCount += item;
         ShowState();
         break;
     case kTestMenu:
@@ -343,7 +353,7 @@ static void MakeMenus(void)
     MenuHandle file = NewMenu(kFileMenu, "\pFile");
     MenuHandle edit = NewMenu(kEditMenu, "\pEdit");
     MenuHandle test = NewMenu(kTestMenu, "\pTest");
-    MenuHandle steps;
+    MenuHandle steps, small;
 
     AppendMenu(apple, "\pAbout LoopTest...;(-");
     AppendResMenu(apple, 'DRVR');
@@ -357,10 +367,16 @@ static void MakeMenus(void)
     /* A hierarchical menu: the item "Steps" opens it, by the menu ID kept in
        its mark, and the Menu Manager is told of it with InsertMenu(.., -1) */
     steps = NewMenu(kStepsMenu, "\pSteps");
-    AppendMenu(steps, "\pAdd 10;Add 100;Add 1000");
+    AppendMenu(steps, "\pAdd 10;Add 100;Add 1000;Small");
     InsertMenu(steps, -1);
     /* An icon on "Add 100" makes that item taller than the others */
     SetItemIcon(steps, 2, 1);
+    /* Steps' fourth item opens a menu of its own */
+    small = NewMenu(kSmallMenu, "\pSmall");
+    AppendMenu(small, "\pAdd 1;Add 2;Add 3");
+    InsertMenu(small, -1);
+    SetItemCmd(steps, 4, hMenuCmd);
+    SetItemMark(steps, 4, kSmallMenu);
     SetItemCmd(test, 7, hMenuCmd);
     SetItemMark(test, 7, kStepsMenu);
     DrawMenuBar();

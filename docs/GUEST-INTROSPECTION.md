@@ -110,7 +110,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
 | `wait_for` | Runs until a window, or an item in one, is as asked for: see [Waiting for a condition](#waiting-for-a-condition). |
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
-| `choose_menu` | A menu item by name, `apple` for the Apple menu; with `subitem`, an item of the hierarchical menu it opens: see [Hierarchical menus](#hierarchical-menus). |
+| `choose_menu` | A menu item by name, `apple` for the Apple menu; with `subitem` (text, or a list to go down through menus that open menus), an item of the hierarchical menu it opens: see [Hierarchical menus](#hierarchical-menus). |
 | `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
 | `mouse` | The mouse a step at a time: `move`, `down`, `up`, for a drag or for watching what a held button does. |
 | `type_text`, `key` | Text on a US keyboard; a key with modifiers, or with `action` `down` or `up`, one held while other input happens (a shift-click). |
@@ -775,6 +775,7 @@ that `state` reads:
   volume and flushes the volume (`FlushVol`): see [Getting results out](#getting-results-out);
 - About: an alert;
 - A shift-click on Increment adds 10, to show a held modifier.
+- Test/Steps/Small is a hierarchical menu of Steps (Add 1, Add 2, Add 3), a submenu of a submenu.
 - Test/Steps opens a hierarchical menu (Add 10, Add 100, Add 1000, the second with an icon so that
   the items differ in height): see
   [Hierarchical menus](#hierarchical-menus).
@@ -878,8 +879,16 @@ makes it taller than the others: every item of Steps was then walked to (the deb
 `RUST_LOG=snow_mcp=debug`, says "walking down Test/Steps to item 3"), and Add 1000, Add 100 and Add
 10 gave `gCount` 1000, 1100 and 1110.
 
-Not done: a submenu of a submenu (not tried), and pop-up menus, which were tried and found out of
-reach for now:
+A submenu of a submenu is `subitem` as a list, one item for each menu that opens another:
+`choose_menu` Test, Steps, `["Small", "Add 3"]` chooses Steps, then Small in the menu it opens,
+then Add 3 in the menu Small opens (`pick_subitems`: each step waits for the menu the last item
+opens, and goes to the next item in one move). `subitem` as text is a list of one. Checked live
+with LoopTest's Steps/Small (menu 141, registered like 140 and named by the mark of Steps' fourth
+item): Add 3 and Add 2 made the count 3 and 5, Add 100 of Steps 105, and a wrong path, whether an
+item that opens no menu (`["Add 10", "Add 1"]`: "Test/Steps/Add 10 doesn't open a submenu") or a
+missing item (the error lists the real ones), changed nothing.
+
+Not done: pop-up menus, which were tried and found out of reach for now:
 - A pop-up control (CDEF 63) is read as `kind: popup`, with its value (the chosen item's number) and
   `range` `[0, menu ID]`, as the control record has it, but nothing more: its `contrlData` is 0, so
   the menu handle isn't there, and the menu isn't in the menu list (the hierarchical-menu entries

@@ -87,12 +87,20 @@ impl Server {
             "wait_idle" => self.wait_idle(args),
             "choose_menu" => {
                 let (menu, item) = (str_arg(args, "menu")?, str_arg(args, "item")?);
-                let subitem = opt_str(args, "subitem");
-                self.driver()?.choose_menu(menu, item, subitem)?;
-                Ok(ToolResult::text(match subitem {
-                    Some(subitem) => format!("chose {menu}/{item}/{subitem}"),
-                    None => format!("chose {menu}/{item}"),
-                }))
+                // One item of a hierarchical menu, or a list of them, one for each
+                // menu that opens another
+                let subitems: Vec<&str> = match args.get("subitem") {
+                    None | Some(Value::Null) => vec![],
+                    Some(Value::String(one)) => vec![one.as_str()],
+                    Some(Value::Array(list)) => list
+                        .iter()
+                        .map(|v| v.as_str().context("subitem is text, or a list of text"))
+                        .collect::<Result<_>>()?,
+                    Some(_) => bail!("subitem is text, or a list of text"),
+                };
+                self.driver()?.choose_menu(menu, item, &subitems)?;
+                let path: String = subitems.iter().map(|i| format!("/{i}")).collect();
+                Ok(ToolResult::text(format!("chose {menu}/{item}{path}")))
             }
             "mouse" => {
                 let d = self.driver()?;
@@ -1500,7 +1508,9 @@ fn specs() -> Vec<ToolSpec> {
             description: "Chooses a menu item with the mouse, by name: menu \"apple\" for the Apple menu, \
                 or a title such as \"File\"; the item is its text, such as \"Shut Down\". \
                 For an item that opens a hierarchical menu (`state` shows it with `submenu`, and the \
-                menu itself under `submenus`), `subitem` is the item to choose in that. \
+                menu itself under `submenus`), `subitem` is the item to choose in that, or, if that \
+                opens another, a list of items: [\"Steps\", \"Add 1\"] chooses Steps in the menu and then Add 1 in \
+                the menu it opens. \
                 The menus are those of the process that is running, which is the frontmost one unless a \
                 background process happens to be running: check state if a menu isn't found. \
                 Follow it with wait_idle.".into(),
@@ -1508,7 +1518,10 @@ fn specs() -> Vec<ToolSpec> {
                 &json!({
                     "menu": {"type": "string"},
                     "item": {"type": "string"},
-                    "subitem": {"type": "string", "description": "An item of the hierarchical menu that `item` opens"},
+                    "subitem": {
+                        "description": "An item of the hierarchical menu that `item` opens, or a list of items to go down through menus that open menus",
+                        "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                    },
                 }),
                 &["menu", "item"],
             ),

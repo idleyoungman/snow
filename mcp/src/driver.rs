@@ -946,9 +946,10 @@ impl Driver {
 
     /// Chooses an item of a menu with the mouse. The menu is "apple" for the
     /// Apple menu, and the item's text is matched without trailing spaces.
-    /// With `subitem`, the item opens a hierarchical menu, and it is the item
-    /// of that that is chosen.
-    pub fn choose_menu(&mut self, title: &str, item: &str, subitem: Option<&str>) -> Result<()> {
+    /// With `subitems`, the item opens a hierarchical menu, and it is the first
+    /// of them that is chosen in that; if that opens one in turn, the next of
+    /// them is chosen in it, and so on.
+    pub fn choose_menu(&mut self, title: &str, item: &str, subitems: &[&str]) -> Result<()> {
         const BUDGET: u64 = 500_000_000;
         let bar = self.menu_bar(None, BUDGET)?;
         let menu = find_menu(&bar, title)?;
@@ -956,10 +957,7 @@ impl Driver {
         self.mouse_button(true)?;
         let result = self
             .pick_item(title, item)
-            .and_then(|submenu| match subitem {
-                Some(subitem) => self.pick_subitem(title, item, submenu, subitem),
-                None => Ok(()),
-            });
+            .and_then(|submenu| self.pick_subitems(title, item, submenu, subitems));
         // Whatever happened, don't leave the button down. After a failure the
         // mouse may be on an item, which releasing it there would choose: it
         // goes to a corner of the screen, off every menu, first.
@@ -996,20 +994,25 @@ impl Driver {
     }
 
     /// With the mouse on an item that opens the hierarchical menu `submenu`,
-    /// waits for it to open and moves to one of its items. The mouse goes
-    /// there in one step, so that it doesn't cross the parent's other items
-    /// on the way and close it.
-    fn pick_subitem(
+    /// goes through `subitems`: waits for the menu to open, moves to the first,
+    /// and, if that opens a menu, on to the next. Each goes to its item in one
+    /// step, so that it doesn't cross the parent's other items on the way and
+    /// close the menu.
+    fn pick_subitems(
         &mut self,
         title: &str,
         item: &str,
-        submenu: Option<u8>,
-        subitem: &str,
+        mut submenu: Option<u8>,
+        subitems: &[&str],
     ) -> Result<()> {
-        let id = submenu.with_context(|| format!("{title}/{item} doesn't open a submenu"))?;
-        let label = format!("{title}/{item}");
-        let menu = self.wait_open_submenu(Some(i16::from(id)), &label)?;
-        self.pick_in_submenu(&menu, &label, subitem)
+        let mut label = format!("{title}/{item}");
+        for subitem in subitems {
+            let id = submenu.with_context(|| format!("{label} doesn't open a submenu"))?;
+            let menu = self.wait_open_submenu(Some(i16::from(id)), &label)?;
+            submenu = self.pick_in_submenu(&menu, &label, subitem)?;
+            label = format!("{label}/{subitem}");
+        }
+        Ok(())
     }
 
     /// Waits for a hierarchical menu to be pulled down: the one with ID `id`,
@@ -1035,8 +1038,9 @@ impl Driver {
     }
 
     /// Moves the mouse to the item `subitem` of the hierarchical menu `menu`,
-    /// which is pulled down, and waits for it to be highlighted
-    fn pick_in_submenu(&mut self, menu: &Menu, label: &str, subitem: &str) -> Result<()> {
+    /// which is pulled down, and waits for it to be highlighted. Returns the
+    /// ID of the menu the item opens, if it opens one.
+    fn pick_in_submenu(&mut self, menu: &Menu, label: &str, subitem: &str) -> Result<Option<u8>> {
         let id = menu.id;
         let number = find_item_number(menu, subitem).with_context(|| {
             format!(
@@ -1064,7 +1068,7 @@ impl Driver {
                 if submenu
                     .is_some_and(|m| m.items.iter().any(|i| i.number == number && i.highlighted))
                 {
-                    return Ok(());
+                    return Ok(target.submenu);
                 }
                 last = submenu.map(|m| {
                     format!(
