@@ -18,6 +18,7 @@ use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
 use crate::summary;
 use crate::symbols::{self, SourceLine, SymbolTable, Symbolize};
 use snow_core::emulator::comm::Breakpoint;
+use snow_core::mac::scc::SccCh;
 
 /// The most cycles a call may run the guest for, so that a call returns in
 /// time for the client that waits for it: about 3 minutes of guest time
@@ -80,6 +81,7 @@ impl Server {
             "cpu" => self.cpu(args),
             "trap_history" => self.trap_history(args),
             "instruction_history" => self.instruction_history(args),
+            "serial" => self.serial(args),
             "save_state" => self.save_state(args),
             "load_state" => self.load_state(args),
             "wait_idle" => self.wait_idle(args),
@@ -751,6 +753,60 @@ impl Server {
         }
     }
 
+    /// What the guest writes to a serial port, and what it is sent
+    fn serial(&mut self, args: &Value) -> Result<ToolResult> {
+        let port = match opt_str(args, "port").unwrap_or("modem") {
+            "modem" => SccCh::A,
+            "printer" => SccCh::B,
+            other => bail!("no port {other:?}: modem or printer"),
+        };
+        let d = self.driver()?;
+        match opt_str(args, "action").unwrap_or("read") {
+            "read" => {
+                let since = args
+                    .get("since")
+                    .map(|v| {
+                        v.as_u64()
+                            .context("since is a cursor: the `next` of a read")
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
+                let log = d.serial(port);
+                let read = log.read(since);
+                let mut out = json!({
+                    "text": read.text,
+                    "next": read.next,
+                    "exit": log.exit_status(),
+                });
+                if read.lost > 0 {
+                    out["lost"] = json!(read.lost);
+                }
+                Ok(ToolResult::text(out.to_string()))
+            }
+            "send" => {
+                let text = str_arg(args, "text")?;
+                if !text.is_ascii() {
+                    bail!("text is ASCII: the guest's port takes bytes");
+                }
+                // A line ends with a carriage return on a Mac
+                let bytes = text.replace("\r\n", "\r").replace('\n', "\r").into_bytes();
+                let count = bytes.len();
+                d.serial_send(port, bytes)?;
+                Ok(ToolResult::text(format!(
+                    "sent {count} bytes to the {} port, if the guest has it open and reads",
+                    opt_str(args, "port").unwrap_or("modem")
+                )))
+            }
+            "clear" => {
+                d.serial_mut(port).clear();
+                Ok(ToolResult::text(
+                    "cleared: a cursor from before reads nothing more",
+                ))
+            }
+            other => bail!("no action {other:?}: read, send or clear"),
+        }
+    }
+
     /// Saves the Mac as it is, memory and disk, to a new file
     fn save_state(&mut self, args: &Value) -> Result<ToolResult> {
         let path = Path::new(str_arg(args, "path")?);
@@ -1276,6 +1332,30 @@ fn specs() -> Vec<ToolSpec> {
                 &json!({
                     "action": {"type": "string", "description": "start, stop or read (default)"},
                     "count": {"type": "integer", "description": "Instructions to show (default 30, at most 500)"},
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "serial",
+            description: "What the guest writes to a serial port, with no file and no flush: a program's \
+                output and result as it runs, even one that then crashes or hangs. The program writes \
+                to the modem port (the `.AOut` driver, SerReset then a write; LoopTest's Test/Serial \
+                Report does it) and the host keeps the bytes. Action `read` (the default) returns \
+                `text` (MacRoman decoded, a carriage return as a newline) since the cursor `since` \
+                (0 for all), the `next` cursor to read the rest with, and `exit`: the status of the \
+                last line `EXIT <n>` the program wrote, or null if it hasn't (it may be running, \
+                have crashed, or not write one). `lost` says how many bytes were dropped from the \
+                front, the log being 1 MiB. `send` puts `text` (ASCII, a newline sent as a carriage \
+                return) on the port for the guest to read; `clear` empties the log. `port` is `modem` \
+                (the default) or `printer`. The guest runs while a call waits for it, so wait_idle \
+                or run first, then read.".into(),
+            schema: object(
+                &json!({
+                    "action": {"type": "string", "description": "read (default), send or clear"},
+                    "port": {"type": "string", "description": "modem (default) or printer"},
+                    "since": {"type": "integer", "description": "For read: the cursor, the `next` of an earlier read (default 0)"},
+                    "text": {"type": "string", "description": "For send: what to send"},
                 }),
                 &[],
             ),

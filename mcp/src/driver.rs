@@ -20,6 +20,7 @@ use snow_core::emulator::comm::{
 use snow_core::emulator::save::load_state_header;
 use snow_core::keymap::{KeyEvent, Keymap};
 use snow_core::mac::MacModel;
+use snow_core::mac::scc::SccCh;
 use snow_core::renderer::DisplayBuffer;
 use snow_core::tickable::Tickable;
 use snow_core::util::mac::{CodeSegments, Menu, MenuBar, Rect, Window, WindowList};
@@ -29,6 +30,7 @@ use crate::deploy::Scratch;
 use crate::diagnosis::diagnose;
 use crate::guard::Guard;
 use crate::keys;
+use crate::serial::SerialLog;
 
 /// Cycles for the guest to see input before the next: the cursor only moves,
 /// and a key only goes down, at the guest's next poll of the ADB devices
@@ -157,6 +159,8 @@ pub struct Driver {
     answers: Answers,
     /// What breakpoints need to be true to stop, for those that have it
     guards: Vec<(Breakpoint, Guard)>,
+    /// What the guest wrote to its serial ports: the modem port, then the printer port
+    serial: [SerialLog; 2],
     /// The cycle of the last input
     last_input: u64,
     /// The disk the Mac booted from
@@ -228,6 +232,7 @@ impl Driver {
             last_frame: None,
             answers: Answers::default(),
             guards: Vec::new(),
+            serial: [SerialLog::default(), SerialLog::default()],
             last_input: 0,
             disk,
             model,
@@ -327,6 +332,9 @@ impl Driver {
                     self.answers.code_segments = Some(segments);
                 }
                 EmulatorEvent::EventWaits(waits) => self.answers.event_waits = Some(waits),
+                EmulatorEvent::SccTransmitData(ch, bytes) => {
+                    self.serial[ch as usize].write(&bytes);
+                }
                 EmulatorEvent::UserMessage(kind, message) => {
                     log::warn!("emulator ({kind:?}): {message}");
                 }
@@ -711,6 +719,24 @@ impl Driver {
             .send(EmulatorCommand::ToggleBreakpoint(breakpoint))?;
         self.pump()?;
         Ok(true)
+    }
+
+    // ---- Serial ports
+
+    /// What the guest wrote to a port
+    pub fn serial(&self, port: SccCh) -> &SerialLog {
+        &self.serial[port as usize]
+    }
+
+    pub fn serial_mut(&mut self, port: SccCh) -> &mut SerialLog {
+        &mut self.serial[port as usize]
+    }
+
+    /// Sends bytes to the guest's port, as if they came in on the line
+    pub fn serial_send(&mut self, port: SccCh, bytes: Vec<u8>) -> Result<()> {
+        self.cmd
+            .send(EmulatorCommand::SccReceiveData(port, bytes))?;
+        self.pump()
     }
 
     /// Starts or stops keeping the A-line traps the guest calls: starting

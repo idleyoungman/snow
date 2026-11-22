@@ -106,6 +106,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `save_state`, `load_state` | A checkpoint of the whole Mac, memory and disk, to a new file, and back to it: see [Saving and restoring the Mac](#saving-and-restoring-the-mac). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
 | `state` | Windows (title, bounds, controls with their `kind`, dialog items with text) and menus, as compact JSON; rectangles are `[left, top, right, bottom]`. With `application`, read at that application's next event request. |
+| `serial` | What the guest writes to its modem port, and its `EXIT <n>` status: see [Output and exit status](#output-and-exit-status-over-the-serial-port). |
 | `read_file` | A text file on the boot disk, which a program has written and flushed: see [Getting results out](#getting-results-out). |
 | `wait_for` | Runs until a window, or an item in one, is as asked for: see [Waiting for a condition](#waiting-for-a-condition). |
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
@@ -879,7 +880,36 @@ gave `LoopTest\ncou` and "[cut at 12 bytes]"; a path that starts with `-` is ref
 taken for an option); and the run folder held only `hdd0.img` and `pram` afterwards.
 
 Not done: a file the guest hasn't flushed, binary files or the resource fork (it is the data fork,
-as text), writing a file to the guest, and a program's output or exit status apart from a file.
+as text), and writing a file to the guest.
+
+### Output and exit status over the serial port
+
+A program can also write to the modem port, with no file and no flush, and the `serial` tool reads
+it as the program runs: output that is there even if the program then crashes or hangs, and an exit
+status.
+
+- **In the guest:** open the output driver and write to it: `OpenDriver("\p.AOut", &ref)`, `SerReset(ref,
+  baud9600 + data8 + noParity + stop10)`, then `PBWriteSync` with the text (LoopTest's `SerialOpen`
+  and `SerialWrite`). A line ends with a carriage return. The status is a line of its own, `EXIT
+  <n>`, which LoopTest writes when it quits. Nothing else is needed: Retro68's console doesn't go to
+  serial, so this is a few lines of Toolbox in the program, not a library.
+- **On the host:** the core already sends what the SCC transmits as `SccTransmitData`; the driver
+  keeps the bytes of each port (`mcp/src/serial.rs`, the last 1 MiB, with a running count). `serial`
+  `read` returns `text` (MacRoman, carriage returns as newlines) since the cursor `since`, the `next`
+  cursor, and `exit`: the status of the last `EXIT <n>` line, or null, which means the program hasn't
+  said (running, crashed, hung, or not one that writes it). `lost` says how many bytes were dropped
+  from the front. `send` puts ASCII text on the port for the guest to read, and `clear` empties the
+  log (a cursor from before then reads `lost`).
+- **The printer port is not for this:** it carries AppleTalk's traffic (2 KB within a boot), so
+  `port` is `modem` by default.
+
+Checked live with LoopTest: Test/Serial Report gave `LoopTest\ncount=1\nname=\nshout=0\n`, a read
+`since` 10 gave the rest, and after Cmd-Q the same log ended `EXIT 0\n` and `exit` was 0. `send` is
+only known to be taken by the driver; LoopTest doesn't read the port.
+
+Not done: input to a program (LoopTest doesn't read), flow control and baud rates (the SCC model
+takes whatever is written), a program that doesn't write the line, and the Retro68 console on
+serial.
 
 ## Test setup
 
@@ -966,7 +996,8 @@ rest is coverage that can grow as programs need it.
   Only the illegal instruction, the bus error and the address error have been tried. A hang still
   can't be told from work done without asking (the debugger can say where the CPU is), and a system
   error that shows a bomb isn't recognised.
-- No exit status or program output, except in a file the program writes and flushes
+- Exit status and program output come only from a program that writes them: to the modem port
+  ([serial](#output-and-exit-status-over-the-serial-port)), or to a file it flushes
   ([Getting results out](#getting-results-out)). A file it doesn't flush may not be on the disk.
 - The debugger reads and writes, traces and has breakpoint conditions, but a condition can't read a
   variable by its type (only bytes, words and longs). See [The debugger](#the-debugger). Names
@@ -1018,7 +1049,7 @@ In rough order:
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **More tools for the control surface.** The program's output and exit status over the serial port. `snow-drive` could
+3. **More tools for the control surface.** A Retro68 console on the serial port, so that `printf` needs no code in the program. `snow-drive` could
    become a thin command-line client of the crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then

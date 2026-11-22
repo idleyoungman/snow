@@ -14,6 +14,9 @@
  *  - File/Save Report: writes the state as text to the file "LoopTest Report"
  *    at the top of the startup volume (however the program was started), and
  *    flushes the volume, so that it is on the disk when the call returns
+ *  - Test/Serial Report: writes the same text to the modem port, and Quit
+ *    writes the line "EXIT 0" there: a program's output and exit status
+ *    without a file (the `serial` tool reads them)
  *  - Test menu: Illegal Instruction, Bus Error and Address Error (system
  *    errors), and Hang (a loop that never asks for an event), to see how the
  *    loop shows a failure
@@ -32,6 +35,7 @@
 #include <Controls.h>
 #include <ControlDefinitions.h>
 #include <Devices.h>
+#include <Serial.h>
 #include <Files.h>
 #include <Gestalt.h>
 #include <NumberFormatting.h>
@@ -129,15 +133,38 @@ static void AppendC(Str255 dst, const char *s)
     AppendP(dst, p);
 }
 
-/* The state as text, one "name=value" to a line, in a file at the top of the
-   startup volume: the way a program gets results out */
-static void SaveReport(void)
+/* The modem port, for output that needs no file: the output driver, whose
+   writes the host reads. 0 if it can't be opened. */
+static short gSerialOut;
+
+static void SerialOpen(void)
 {
-    static const unsigned char name[] = "\pLoopTest Report";
-    Str255 text, number;
-    SysEnvRec environment;
-    short volume, file;
-    long length;
+    if (OpenDriver("\p.AOut", &gSerialOut) != noErr) {
+        gSerialOut = 0;
+        return;
+    }
+    SerReset(gSerialOut, baud9600 + data8 + noParity + stop10);
+}
+
+/* A Pascal string, written as it is, to the port */
+static void SerialWrite(ConstStr255Param text)
+{
+    ParamBlockRec pb;
+
+    if (gSerialOut == 0 || text[0] == 0)
+        return;
+    pb.ioParam.ioCompletion = NULL;
+    pb.ioParam.ioRefNum = gSerialOut;
+    pb.ioParam.ioBuffer = (Ptr)&text[1];
+    pb.ioParam.ioReqCount = text[0];
+    pb.ioParam.ioPosMode = 0;
+    PBWriteSync(&pb);
+}
+
+/* The state as text, one "name=value" to a line */
+static void BuildReport(Str255 text)
+{
+    Str255 number;
 
     text[0] = 0;
     AppendC(text, "LoopTest\rcount=");
@@ -148,6 +175,19 @@ static void SaveReport(void)
     AppendC(text, "\rshout=");
     AppendC(text, gShout ? "1" : "0");
     AppendC(text, "\r");
+}
+
+/* The report in a file at the top of the startup volume: the way a program
+   gets results out */
+static void SaveReport(void)
+{
+    static const unsigned char name[] = "\pLoopTest Report";
+    Str255 text;
+    SysEnvRec environment;
+    short volume, file;
+    long length;
+
+    BuildReport(text);
 
     /* The startup volume, not the default one: a program started from a
        floppy has the floppy for its default volume */
@@ -164,6 +204,14 @@ static void SaveReport(void)
     FSWrite(file, &length, &text[1]);
     FSClose(file);
     FlushVol(NULL, volume);
+}
+
+static void SerialReport(void)
+{
+    Str255 text;
+
+    BuildReport(text);
+    SerialWrite(text);
 }
 
 static void Reset(void)
@@ -242,6 +290,8 @@ static void DoMenu(long choice)
             /* An odd instruction address: the 68040 allows odd data
                addresses, but not this */
             ((void (*)(void))0x00001001)();
+        } else if (item == 5) {
+            SerialReport();
         }
         break;
     }
@@ -310,7 +360,7 @@ static void MakeMenus(void)
     InsertMenu(apple, 0);
     InsertMenu(file, 0);
     InsertMenu(edit, 0);
-    AppendMenu(test, "\pIllegal Instruction;Hang;Bus Error;Address Error");
+    AppendMenu(test, "\pIllegal Instruction;Hang;Bus Error;Address Error;Serial Report");
     InsertMenu(test, 0);
     DrawMenuBar();
 }
@@ -344,6 +394,7 @@ int main(void)
     InitCursor();
     FlushEvents(everyEvent, 0);
 
+    SerialOpen();
     MakeMenus();
     MakeWindow();
 
@@ -364,5 +415,7 @@ int main(void)
             break;
         }
     }
+    /* How a program says it is done: the status, on a line of its own */
+    SerialWrite("\pEXIT 0\r");
     return 0;
 }

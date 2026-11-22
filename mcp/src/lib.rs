@@ -10,6 +10,7 @@ pub mod guard;
 pub mod keys;
 pub mod lines;
 pub mod protocol;
+pub mod serial;
 pub mod summary;
 pub mod symbols;
 pub mod tools;
