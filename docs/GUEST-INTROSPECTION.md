@@ -112,6 +112,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `wait_idle` | Runs until the application (default: the one that asked last) has waited for input for `settle` cycles since the last input. On a timeout it fails, says why (see [Why a wait times out](#why-a-wait-times-out)) and what the windows are. |
 | `choose_menu` | A menu item by name, `apple` for the Apple menu; with `subitem`, an item of the hierarchical menu it opens: see [Hierarchical menus](#hierarchical-menus). |
 | `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
+| `mouse` | The mouse a step at a time: `move`, `down`, `up`, for a drag or for watching what a held button does. |
 | `type_text`, `key` | Text on a US keyboard; a key with modifiers. |
 | `screenshot`, `run` | The screen as a PNG; run for some cycles. |
 
@@ -876,8 +877,22 @@ makes it taller than the others: every item of Steps was then walked to (the deb
 `RUST_LOG=snow_mcp=debug`, says "walking down Test/Steps to item 3"), and Add 1000, Add 100 and Add
 10 gave `gCount` 1000, 1100 and 1110.
 
-Not done: pop-up menus (a control's menu, which isn't in the list) and a submenu of a submenu (not
-tried).
+Not done: a submenu of a submenu (not tried), and pop-up menus, which were tried and found out of
+reach for now:
+- A pop-up control (CDEF 63) is read as `kind: popup`, with its value (the chosen item's number) and
+  `range` `[0, menu ID]`, as the control record has it, but nothing more: its `contrlData` is 0, so
+  the menu handle isn't there, and the menu isn't in the menu list (the hierarchical-menu entries
+  are only the application's own `InsertMenu(.., -1)`) until it is up.
+- `PopUpMenuSelect` tracks the menu itself, not through `MenuSelect`: a pop-up that is held down
+  isn't in the menu bar definition's saved state, so its place and the item under the mouse can't be
+  read the way a submenu's are.
+- LoopTest was given a Style pop-up in Settings (`CNTL` 131 of procID 1008 or 1009, `MENU` 131, in
+  the dialog as a `Control` item) to try. Both resources were in the built program and the control
+  was read, but it was not drawn in the dialog, and so no choice could be tried. Why isn't known (the
+  popup's `contrlData` being 0 says its definition function didn't initialise it), and the pop-up
+  was taken out again.
+A way in that might work: press on the control, move by (option - value) items of 16 pixels, release,
+and read the value back; it needs a pop-up that draws.
 
 ## Why a wait times out
 
@@ -1137,8 +1152,9 @@ rest is coverage that can grow as programs need it.
 
 **Input**
 - `type_text` and `key` assume a US keyboard.
-- Dragging, holding a key down, and mouse events in a drawing area that isn't a control haven't
-  been tried.
+- Holding a key down, and mouse events in a drawing area that isn't a control, haven't been tried.
+  Dragging works with `mouse`: down on LoopTest's title bar at (200, 50), a few moves, up, and its
+  window went from (40, 60) to (140, 160), as far as the mouse went.
 
 **Workflow**
 - `wait_for` waits for a window title or an item's value or text ([Waiting for a condition](#waiting-for-a-condition)),

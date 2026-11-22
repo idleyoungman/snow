@@ -1001,37 +1001,53 @@ impl Driver {
         subitem: &str,
     ) -> Result<()> {
         let id = submenu.with_context(|| format!("{title}/{item} doesn't open a submenu"))?;
-        let id = i16::from(id);
+        let label = format!("{title}/{item}");
+        let menu = self.wait_open_submenu(Some(i16::from(id)), &label)?;
+        self.pick_in_submenu(&menu, &label, subitem)
+    }
+
+    /// Waits for a hierarchical menu to be pulled down: the one with ID `id`,
+    /// or with none, whichever is. `label` says what it is the menu of.
+    fn wait_open_submenu(&mut self, id: Option<i16>, label: &str) -> Result<Menu> {
         let start = self.cycles();
-        let menu = loop {
+        loop {
             // A read that fails is the Menu Manager mid-change: look again
             if let Ok(bar) = self.menu_bar(None, 10_000_000) {
-                if let Some(m) = bar.submenus.iter().find(|m| m.id == id && m.open.is_some()) {
-                    break m.clone();
+                let open = bar
+                    .submenus
+                    .iter()
+                    .find(|m| id.is_none_or(|id| m.id == id) && m.open.is_some());
+                if let Some(m) = open {
+                    return Ok(m.clone());
                 }
             }
             if self.cycles() - start > 500_000_000 {
-                return Err(Timeout(format!("the submenu of {title}/{item} didn't open")).into());
+                return Err(Timeout(format!("the menu of {label} didn't open")).into());
             }
             self.run(1_000_000)?;
-        };
-        let number = find_item_number(&menu, subitem).with_context(|| {
+        }
+    }
+
+    /// Moves the mouse to the item `subitem` of the hierarchical menu `menu`,
+    /// which is pulled down, and waits for it to be highlighted
+    fn pick_in_submenu(&mut self, menu: &Menu, label: &str, subitem: &str) -> Result<()> {
+        let id = menu.id;
+        let number = find_item_number(menu, subitem).with_context(|| {
             format!(
-                "no item {subitem} in {title}/{item}; it has {:?}",
-                item_texts(&menu)
+                "no item {subitem} in {label}; it has {:?}",
+                item_texts(menu)
             )
         })?;
         let target = &menu.items[number as usize - 1];
         if !target.enabled {
-            bail!("{title}/{item}/{subitem} is disabled");
+            bail!("{label}/{subitem} is disabled");
         }
         match target.bounds {
             Some(bounds) => self.move_mouse_to(bounds)?,
             // Items of different heights have no known position: walk down
             None => {
                 let open = menu.open.context("the submenu isn't open")?;
-                let label = format!("{title}/{item}");
-                self.walk_to_item(&MenuRef::Sub(id), &label, number, open)?;
+                self.walk_to_item(&MenuRef::Sub(id), label, number, open)?;
             }
         }
         let start = self.cycles();
@@ -1054,7 +1070,7 @@ impl Driver {
             }
             if self.cycles() - start > 500_000_000 {
                 return Err(Timeout(format!(
-                    "{subitem} wasn't highlighted: the mouse went to {:?}, the submenu had been open at {:?}, and now it is {}",
+                    "{subitem} wasn't highlighted: the mouse went to {:?}, the menu had been open at {:?}, and now it is {}",
                     target.bounds,
                     menu.open,
                     last.as_deref().unwrap_or("not in the menu list")

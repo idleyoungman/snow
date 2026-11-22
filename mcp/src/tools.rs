@@ -94,15 +94,24 @@ impl Server {
                     None => format!("chose {menu}/{item}"),
                 }))
             }
-            "click" => {
-                let (x, y) = (coordinate(args, "x")?, coordinate(args, "y")?);
+            "mouse" => {
                 let d = self.driver()?;
-                if bool_arg(args, "double") {
-                    d.double_click(x, y)?;
-                } else {
-                    d.click(x, y)?;
+                let action = str_arg(args, "action")?;
+                match action {
+                    "move" => {
+                        let (x, y) = (coordinate(args, "x")?, coordinate(args, "y")?);
+                        d.move_mouse(x, y)?;
+                        Ok(ToolResult::text(format!("the mouse is at ({x}, {y})")))
+                    }
+                    "down" | "up" => {
+                        if args.get("x").is_some() {
+                            d.move_mouse(coordinate(args, "x")?, coordinate(args, "y")?)?;
+                        }
+                        d.mouse_button(action == "down")?;
+                        Ok(ToolResult::text(format!("the button is {action}")))
+                    }
+                    other => bail!("no action {other:?}: move, down or up"),
                 }
-                Ok(ToolResult::text(format!("clicked ({x}, {y})")))
             }
             "click_item" => {
                 let item = str_arg(args, "item")?;
@@ -1496,15 +1505,18 @@ fn specs() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
-            name: "click",
-            description: "Clicks at a screen point (the mouse is moved there first). Follow it with wait_idle.".into(),
+            name: "mouse",
+            description: "The mouse a step at a time, for what click can't do: `move` it to a point, \
+                press (`down`) or release (`up`) the button, with `x` and `y` to move first. A drag is \
+                down at one point, move, up. A button left down stays down across calls, so release \
+                it. The guest only sees it when it runs (run, wait_idle).".into(),
             schema: object(
                 &json!({
+                    "action": {"type": "string", "description": "move, down or up"},
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
-                    "double": {"type": "boolean"},
                 }),
-                &["x", "y"],
+                &["action"],
             ),
         },
         ToolSpec {
