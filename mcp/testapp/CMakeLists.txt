@@ -8,7 +8,8 @@
 cmake_minimum_required(VERSION 3.9)
 project(LoopTest)
 
-add_application(LoopTest looptest.c looptest.r)
+# serial_stdio.c: printf on the modem port, and the exit status as a line
+add_application(LoopTest looptest.c serial_stdio.c looptest.r)
 
 # Debug info, so that the MCP server's symbols can say the source line of an
 # address, and not only the function: Retro68's `.gdb` file has line numbers

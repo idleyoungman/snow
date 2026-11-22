@@ -1340,8 +1340,8 @@ fn specs() -> Vec<ToolSpec> {
             name: "serial",
             description: "What the guest writes to a serial port, with no file and no flush: a program's \
                 output and result as it runs, even one that then crashes or hangs. The program writes \
-                to the modem port (the `.AOut` driver, SerReset then a write; LoopTest's Test/Serial \
-                Report does it) and the host keeps the bytes. Action `read` (the default) returns \
+                to the modem port (add mcp/testapp/serial_stdio.c and `printf` goes there, and \
+                `exit(n)` writes `EXIT n`) and the host keeps the bytes. Action `read` (the default) returns \
                 `text` (MacRoman decoded, a carriage return as a newline) since the cursor `since` \
                 (0 for all), the `next` cursor to read the rest with, and `exit`: the status of the \
                 last line `EXIT <n>` the program wrote, or null if it hasn't (it may be running, \
