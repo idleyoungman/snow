@@ -14,7 +14,7 @@ use crate::driver::{BootConfig, Driver, Halted, StepTo, Timeout, check_not_base}
 use crate::keys;
 use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
 use crate::summary;
-use crate::symbols::{self, SymbolTable, Symbolize};
+use crate::symbols::{self, SourceLine, SymbolTable, Symbolize};
 
 /// The most cycles a call may run the guest for, so that a call returns in
 /// time for the client that waits for it: about 3 minutes of guest time
@@ -374,16 +374,26 @@ impl Server {
                     let address = symbols.address_of(name).with_context(|| {
                         format!("no function {name:?} in memory: loaded symbols, and the program loaded?")
                     })?;
+                    let line = symbols.line_of(address);
                     return Ok(ToolResult::text(
-                        json!({"name": name, "address": format!("${address:08X}")}).to_string(),
+                        json!({
+                            "name": name,
+                            "address": format!("${address:08X}"),
+                            "line": line.as_ref().map(SourceLine::short),
+                            "file": line.map(|l| l.file),
+                        })
+                        .to_string(),
                     ));
                 }
                 let address =
                     debug::parse_address(str_arg(args, "address")?, &d.registers(), symbols)?;
+                let line = symbols.line_of(address);
                 Ok(ToolResult::text(
                     json!({
                         "address": format!("${address:08X}"),
                         "symbol": symbols.name_of(address),
+                        "line": line.as_ref().map(SourceLine::short),
+                        "file": line.map(|l| l.file),
                     })
                     .to_string(),
                 ))
@@ -631,7 +641,7 @@ impl Server {
                         "cycle {:>12}  PC=${:08X}{}  _{} (${:04X})\n",
                         e.cycles,
                         e.pc,
-                        debug::place(symbols, e.pc),
+                        debug::where_is(symbols, e.pc),
                         name(e.trap).unwrap_or("unknown"),
                         e.trap
                     ));
@@ -1013,10 +1023,12 @@ fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "symbols",
-            description: "The names of a program's functions, for the debugger: registers, disassemble, \
-                stop reports and trap_history then say `<DoMenu+0x1E>` for an address in a function, \
-                and an address can be a function's name (`memory DoMenu`, `breakpoint exec DoMenu`, \
-                `DoMenu+$20`). They come from the ELF file Retro68 writes next to a build, \
+            description: "The names of a program's functions and its lines of source, for the debugger: \
+                registers, disassemble, stop reports and trap_history then say `<DoMenu+0x1E> \
+                looptest.c:233` for an address, and an address can be a function's name (`memory \
+                DoMenu`, `DoMenu+$20`) or a line (`breakpoint exec looptest.c:233`: the code of that \
+                line, or of the next that has some). Lines need the program built with `-g`; \
+                without it there are names only, and `status` says so. They come from the ELF file Retro68 writes next to a build, \
                 `Program.code.bin.gdb`, and deploy and launch load it by themselves when it is next to \
                 the `.bin`. Where the program's code is in memory comes from the guest's own \
                 resource maps (each CODE segment is loaded where the Segment Loader likes), and is read \
@@ -1052,10 +1064,11 @@ fn specs() -> Vec<ToolSpec> {
             description: "A hex dump of the guest's memory, as the CPU sees it (logical addresses), with \
                 `??` for what can't be read. Reading changes nothing. `address` is $hex, 0xhex or \
                 decimal, or a register (pc, sp, a0-a7, d0-d7, usp, isp, vbr), with + or - an offset: \
-                `sp`, `a0+4`, `$B5C`.".into(),
+                `sp`, `a0+4`, `$B5C`. With the program's symbols (the symbols tool) it can also be a \
+                function (`DoMenu+$20`) or a line of source (`looptest.c:233`).".into(),
             schema: object(
                 &json!({
-                    "address": {"type": "string", "description": "$hex, 0xhex, decimal, or a register, with an optional +/- offset"},
+                    "address": {"type": "string", "description": "$hex, 0xhex, decimal, a register, a function, or file.c:line; with an optional +/- offset"},
                     "length": {"type": "integer", "description": "Bytes (default 64, at most 4096)"},
                 }),
                 &["address"],

@@ -9,3 +9,8 @@ cmake_minimum_required(VERSION 3.9)
 project(LoopTest)
 
 add_application(LoopTest looptest.c looptest.r)
+
+# Debug info, so that the MCP server's symbols can say the source line of an
+# address, and not only the function: Retro68's `.gdb` file has line numbers
+# only for what was built with -g
+target_compile_options(LoopTest PRIVATE -g)

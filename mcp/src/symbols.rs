@@ -13,9 +13,30 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use snow_core::util::mac::CodeSegment;
+
+use crate::elf::{ElfFile, c_string};
+use crate::lines::{LineTable, Strings};
+
+/// A line of source: the file, as the build has it (a full path), and the line
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLine {
+    pub file: String,
+    pub line: u32,
+}
+
+impl SourceLine {
+    /// `looptest.c:233`: the file without its directories
+    pub fn short(&self) -> String {
+        format!(
+            "{}:{}",
+            self.file.rsplit('/').next().unwrap_or(&self.file),
+            self.line
+        )
+    }
+}
 
 /// Names addresses, and addresses names: what the debugger asks of symbols
 pub trait Symbolize {
@@ -23,6 +44,16 @@ pub trait Symbolize {
     fn name_of(&self, address: u32) -> Option<String>;
     /// The address of a function, in the guest
     fn address_of(&self, name: &str) -> Option<u32>;
+    /// The line of source an address is, if the program was built with `-g`
+    fn line_of(&self, _address: u32) -> Option<SourceLine> {
+        None
+    }
+    /// The address of the code of a line of a file, and the line that has it: the
+    /// one asked for, or the next that has code. `file` can be the end of the
+    /// file's path: `looptest.c`, or `testapp/looptest.c`.
+    fn address_of_line(&self, _file: &str, _line: u32) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// No symbols
@@ -63,23 +94,10 @@ pub struct Elf {
     pub sections: Vec<CodeSection>,
     /// In the order of the file's symbol table
     pub symbols: Vec<Symbol>,
-}
-
-fn be16(bytes: &[u8], at: usize) -> Result<u16> {
-    let b = bytes.get(at..at + 2).context("the ELF file is cut short")?;
-    Ok(u16::from_be_bytes([b[0], b[1]]))
-}
-
-fn be32(bytes: &[u8], at: usize) -> Result<u32> {
-    let b = bytes.get(at..at + 4).context("the ELF file is cut short")?;
-    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-/// A NUL-ended string in a string table
-fn c_string(table: &[u8], at: usize) -> Result<String> {
-    let rest = table.get(at..).context("a name is outside its table")?;
-    let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-    Ok(String::from_utf8_lossy(&rest[..len]).into_owned())
+    /// The source lines, if the program has debug info and it could be read
+    pub lines: Option<LineTable>,
+    /// Why there are no lines, or what is missing from them
+    pub lines_note: Option<String>,
 }
 
 /// The CODE segment a section of this name is, if it is one: `.code00002` is
@@ -93,63 +111,35 @@ fn segment_of(name: &str) -> Option<i16> {
 
 /// Reads the code sections and the function symbols of a 32-bit big-endian ELF
 pub fn parse_elf(bytes: &[u8]) -> Result<Elf> {
-    if bytes.get(..4) != Some(b"\x7FELF") {
-        bail!("not an ELF file");
-    }
-    if bytes.get(4) != Some(&1) || bytes.get(5) != Some(&2) {
-        bail!("not a 32-bit big-endian ELF file, as a 68k program's is");
-    }
-    let shoff = be32(bytes, 0x20)? as usize;
-    let shentsize = be16(bytes, 0x2E)? as usize;
-    let shnum = be16(bytes, 0x30)? as usize;
-    let shstrndx = be16(bytes, 0x32)? as usize;
-    if shentsize < 40 || shnum == 0 {
-        bail!("the ELF file has no section headers: was it stripped?");
-    }
-
-    // The section headers: name offset, type, flags, address, file offset, size,
-    // link, info, alignment, entry size
-    let header = |i: usize| -> Result<[u32; 10]> {
-        let at = shoff + i * shentsize;
-        let mut h = [0u32; 10];
-        for (n, field) in h.iter_mut().enumerate() {
-            *field = be32(bytes, at + 4 * n)?;
-        }
-        Ok(h)
-    };
-    let slice = |h: &[u32; 10]| -> Result<&[u8]> {
-        bytes
-            .get(h[4] as usize..(h[4] as usize).saturating_add(h[5] as usize))
-            .context("a section is outside the ELF file")
-    };
-    let names = slice(&header(shstrndx)?)?;
+    let file = ElfFile::parse(bytes)?;
 
     let mut sections = Vec::new();
     // Section index to segment, for the symbols
     let mut segment_of_section = BTreeMap::new();
-    let mut symtab = None;
-    for i in 0..shnum {
-        let h = header(i)?;
-        let name = c_string(names, h[0] as usize)?;
-        match (h[1], segment_of(&name)) {
-            // Program bits: SHT_PROGBITS. `.strippedmacsbugnames` has none.
-            (1, Some(segment)) => {
-                sections.push(CodeSection {
-                    segment,
-                    vma: h[3],
-                    size: h[5],
-                });
-                segment_of_section.insert(i as u16, segment);
-            }
-            (2, _) => symtab = Some(h),
-            _ => (),
+    for (i, section) in file.sections.iter().enumerate() {
+        // Program bits: SHT_PROGBITS. `.strippedmacsbugnames` has none.
+        if let (1, Some(segment)) = (section.kind, segment_of(&section.name)) {
+            sections.push(CodeSection {
+                segment,
+                vma: section.addr,
+                size: section.size,
+            });
+            segment_of_section.insert(i as u16, segment);
         }
     }
-    let symtab = symtab.context("the ELF file has no symbol table: was it stripped?")?;
-    let strings = slice(&header(symtab[6] as usize)?)?;
+    let symtab = file
+        .sections
+        .iter()
+        .find(|s| s.kind == 2)
+        .context("the ELF file has no symbol table: was it stripped?")?;
+    let strings = file
+        .sections
+        .get(symtab.link as usize)
+        .context("the symbol table has no string table")?;
+    let strings = file.data(strings)?;
 
     let mut symbols = Vec::new();
-    for entry in slice(&symtab)?.chunks_exact(16) {
+    for entry in file.data(symtab)?.chunks_exact(16) {
         let name_at = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
         let address = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
         let size = u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]);
@@ -174,7 +164,46 @@ pub fn parse_elf(bytes: &[u8]) -> Result<Elf> {
             segment,
         });
     }
-    Ok(Elf { sections, symbols })
+    let (lines, lines_note) = read_lines(&file);
+    Ok(Elf {
+        sections,
+        symbols,
+        lines,
+        lines_note,
+    })
+}
+
+/// The line table of an ELF file, if it has one that can be read: what is
+/// wrong with it is said, and doesn't stop the symbols
+fn read_lines(file: &ElfFile) -> (Option<LineTable>, Option<String>) {
+    let section = |name| file.section_data(name).ok().flatten();
+    let Some(debug_line) = section(".debug_line") else {
+        return (
+            None,
+            Some("no .debug_line: build the program with -g for source lines".to_string()),
+        );
+    };
+    let strings = Strings {
+        debug_str: section(".debug_str"),
+        debug_line_str: section(".debug_line_str"),
+    };
+    match LineTable::parse(debug_line, strings) {
+        Ok(table) if table.row_count() == 0 => (None, Some("the line table is empty".to_string())),
+        Ok(table) => {
+            let note = (table.skipped_units() > 0).then(|| {
+                format!(
+                    "{} units left out: their files' names are in .debug_line_str, which the \
+                     linker dropped (the program's own are not)",
+                    table.skipped_units()
+                )
+            });
+            (Some(table), note)
+        }
+        Err(e) => (
+            None,
+            Some(format!("the line table couldn't be read: {e:#}")),
+        ),
+    }
 }
 
 /// The symbols of a program, and where its segments are in the guest
@@ -188,6 +217,8 @@ pub struct SymbolTable {
     symbols: Vec<Symbol>,
     /// The guest address of the first instruction of each loaded segment
     starts: BTreeMap<i16, u32>,
+    lines: Option<LineTable>,
+    lines_note: Option<String>,
 }
 
 impl SymbolTable {
@@ -199,6 +230,8 @@ impl SymbolTable {
             sections: elf.sections,
             symbols: elf.symbols,
             starts: BTreeMap::new(),
+            lines: elf.lines,
+            lines_note: elf.lines_note,
         }
     }
 
@@ -238,31 +271,45 @@ impl SymbolTable {
         placed
     }
 
+    /// The address a guest address is linked at, if it is in the code of a
+    /// segment that is loaded
+    fn link_of(&self, address: u32) -> Option<(&CodeSection, u32)> {
+        self.sections.iter().find_map(|section| {
+            let start = *self.starts.get(&section.segment)?;
+            let offset = address.wrapping_sub(start);
+            // Lazily: an address below the segment wraps to a huge offset
+            (offset < section.size).then(|| (section, section.vma + offset))
+        })
+    }
+
+    /// The guest address of a linked address, if its segment is loaded
+    fn runtime_of(&self, link: u32) -> Option<u32> {
+        let section = self
+            .sections
+            .iter()
+            .find(|s| (s.vma..s.vma + s.size).contains(&link))?;
+        Some(
+            self.starts
+                .get(&section.segment)?
+                .wrapping_add(link - section.vma),
+        )
+    }
+
     /// The function an address is in, and how far into it
     pub fn locate(&self, address: u32) -> Option<(&Symbol, u32)> {
-        for section in &self.sections {
-            let Some(&start) = self.starts.get(&section.segment) else {
-                continue;
-            };
-            let offset = address.wrapping_sub(start);
-            if offset >= section.size {
-                continue;
-            }
-            let link = section.vma + offset;
-            // The last symbol of the segment at or before it
-            let symbol = self
-                .symbols
-                .iter()
-                .filter(|s| s.segment == section.segment && s.address <= link)
-                .max_by_key(|s| s.address)?;
-            // A function ends where its size says; a label without one, at
-            // the end of the section
-            if symbol.size != 0 && link >= symbol.address + symbol.size {
-                return None;
-            }
-            return Some((symbol, link - symbol.address));
+        let (section, link) = self.link_of(address)?;
+        // The last symbol of the segment at or before it
+        let symbol = self
+            .symbols
+            .iter()
+            .filter(|s| s.segment == section.segment && s.address <= link)
+            .max_by_key(|s| s.address)?;
+        // A function ends where its size says; a label without one, at the end
+        // of the section
+        if symbol.size != 0 && link >= symbol.address + symbol.size {
+            return None;
         }
-        None
+        Some((symbol, link - symbol.address))
     }
 
     /// What the table says of itself
@@ -282,6 +329,8 @@ impl SymbolTable {
             "application": self.application,
             "file": self.file,
             "symbols": self.symbols.len(),
+            "lines": self.lines.as_ref().map(LineTable::row_count),
+            "lines_note": self.lines_note,
             "placed": self.is_placed(),
             "segments": segments,
         })
@@ -304,6 +353,20 @@ impl Symbolize for SymbolTable {
             .iter()
             .filter(|s| s.name == name)
             .find_map(|s| self.runtime(s))
+    }
+
+    fn line_of(&self, address: u32) -> Option<SourceLine> {
+        let (_, link) = self.link_of(address)?;
+        let (file, line) = self.lines.as_ref()?.lookup(link)?;
+        Some(SourceLine {
+            file: file.to_owned(),
+            line,
+        })
+    }
+
+    fn address_of_line(&self, file: &str, line: u32) -> Option<(u32, u32)> {
+        let (link, actual) = self.lines.as_ref()?.address_of(file, line)?;
+        Some((self.runtime_of(link)?, actual))
     }
 }
 
@@ -334,7 +397,7 @@ mod tests {
         // Section 0 is the null section; then the given ones, then .symtab,
         // .strtab and .shstrtab
         let mut shstr = vec![0u8];
-        let mut add_name = |table: &mut Vec<u8>, name: &str| -> u32 {
+        let add_name = |table: &mut Vec<u8>, name: &str| -> u32 {
             let at = table.len() as u32;
             table.extend_from_slice(name.as_bytes());
             table.push(0);
@@ -624,6 +687,95 @@ mod tests {
             Some("ShowState+0x15E")
         );
         assert_eq!(table.address_of("AppendP"), Some(0x0074_6558));
+    }
+
+    /// The program, with the line table of `lines::tests::sample_section`: line
+    /// 10 at $100, 12 at $106, the code ends at $10E, which is in segment 2
+    fn program_with_lines() -> Vec<u8> {
+        elf(
+            &[
+                (".code00001", 1, 0x0000, vec![0x4E; 0x100]),
+                (".code00002", 1, 0x0100, vec![0x4E; 0x80]),
+                (".debug_line", 1, 0, crate::lines::tests::sample_section()),
+            ],
+            &[
+                ("_start", 0, 0x20, FUNC, 1),
+                ("DoMenu", 0x100, 0x40, FUNC, 2),
+            ],
+        )
+    }
+
+    #[test]
+    fn lines_come_with_the_symbols_when_the_program_has_them() {
+        let e = parse_elf(&program_with_lines()).unwrap();
+        assert_eq!(e.lines.as_ref().map(|l| l.row_count()), Some(3));
+        assert_eq!(e.lines_note, None);
+        let mut t = SymbolTable::new("Prog", Path::new("Prog.code.bin.gdb"), e);
+        // Segment 2 is loaded at $7000
+        t.place(&[loaded(2, Some(0x7000))]);
+        let at = |t: &SymbolTable, a| t.line_of(a).map(|l| (l.file, l.line));
+        assert_eq!(at(&t, 0x7000), Some(("src/a.c".to_string(), 10)));
+        assert_eq!(at(&t, 0x7005), Some(("src/a.c".to_string(), 10)));
+        assert_eq!(at(&t, 0x7006), Some(("src/a.c".to_string(), 12)));
+        // The code of the unit ends at $10E, which is $700E
+        assert_eq!(at(&t, 0x700E), None);
+        // Not in a loaded segment
+        assert_eq!(at(&t, 0x6FFF), None);
+        assert_eq!(t.line_of(0x7006).unwrap().short(), "a.c:12");
+        // And the way back, to the guest's address
+        assert_eq!(t.address_of_line("a.c", 12), Some((0x7006, 12)));
+        assert_eq!(t.address_of_line("src/a.c", 10), Some((0x7000, 10)));
+        // A line with no code is the next with some
+        assert_eq!(t.address_of_line("a.c", 11), Some((0x7006, 12)));
+        assert_eq!(t.address_of_line("a.c", 99), None);
+        assert_eq!(t.address_of_line("other.c", 10), None);
+        // The code moves, and so do the lines
+        t.place(&[loaded(2, Some(0x9000))]);
+        assert_eq!(t.address_of_line("a.c", 12), Some((0x9006, 12)));
+        assert_eq!(at(&t, 0x7006), None);
+        // Segment 2 not loaded: no address for its lines
+        t.place(&[loaded(2, None)]);
+        assert_eq!(t.address_of_line("a.c", 12), None);
+    }
+
+    #[test]
+    fn a_program_built_without_debug_info_says_so() {
+        let e = parse_elf(&program()).unwrap();
+        assert!(e.lines.is_none());
+        assert!(
+            e.lines_note.as_deref().unwrap().contains("-g"),
+            "{:?}",
+            e.lines_note
+        );
+        let mut t = SymbolTable::new("Prog", Path::new("P.gdb"), e);
+        t.place(&[loaded(2, Some(0x7000))]);
+        // The names are there, the lines aren't
+        assert!(t.name_of(0x7000).is_some());
+        assert_eq!(t.line_of(0x7000), None);
+        assert_eq!(t.address_of_line("a.c", 1), None);
+        let status = t.status();
+        assert!(status["lines"].is_null());
+        assert!(status["lines_note"].as_str().unwrap().contains("-g"));
+    }
+
+    #[test]
+    fn a_line_table_that_cant_be_read_doesnt_lose_the_symbols() {
+        let bytes = elf(
+            &[
+                (".code00001", 1, 0, vec![0x4E; 0x100]),
+                // DWARF 9, which isn't one
+                (".debug_line", 1, 0, vec![0, 0, 0, 4, 0, 9, 0, 0]),
+            ],
+            &[("_start", 0, 0x20, FUNC, 1)],
+        );
+        let e = parse_elf(&bytes).unwrap();
+        assert_eq!(e.symbols.len(), 1);
+        assert!(e.lines.is_none());
+        assert!(
+            e.lines_note.as_deref().unwrap().contains("DWARF 9"),
+            "{:?}",
+            e.lines_note
+        );
     }
 
     #[test]

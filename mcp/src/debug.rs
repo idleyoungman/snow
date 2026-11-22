@@ -45,9 +45,29 @@ const CRASHES: [&str; 7] = [
 /// An address: `$40A1B2` or `0x40A1B2` in hex, or decimal, or a register
 /// (`pc`, `sp`, `a0` to `a7`, `d0` to `d7`, `usp`, `isp`, `vbr`), or the name of
 /// a function of the program, with an offset added or taken off: `a7+4`,
-/// `pc-$10`, `DoMenu+$20`.
+/// `pc-$10`, `DoMenu+$20`. Or a line of the program's source: `looptest.c:233`.
 pub fn parse_address(text: &str, regs: &RegisterFile, syms: &dyn Symbolize) -> Result<u32> {
     let text = text.trim();
+    // A line of source, `looptest.c:233`, is the code of that line (or of the
+    // next that has some): the digits after the last colon, and then nothing,
+    // or an offset
+    if let Some((file, rest)) = text.rsplit_once(':') {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let (line, offset) = rest.split_at(digits);
+        let offset = offset.trim_start();
+        if !file.is_empty() && digits > 0 && (offset.is_empty() || offset.starts_with(['+', '-'])) {
+            let base = syms
+                .address_of_line(file.trim(), line.parse().unwrap_or(u32::MAX))
+                .map(|(address, _)| address)
+                .with_context(|| {
+                    format!(
+                        "no code at {file}:{line}: the program's symbols with source lines (built with -g), \
+                         loaded and in memory?"
+                    )
+                })?;
+            return with_offset(base, offset, regs, syms);
+        }
+    }
     // The first term ends at the first + or - that isn't its first character
     let split = text
         .char_indices()
@@ -56,6 +76,11 @@ pub fn parse_address(text: &str, regs: &RegisterFile, syms: &dyn Symbolize) -> R
         .map_or(text.len(), |(i, _)| i);
     let (base, offset) = text.split_at(split);
     let base = number_or_register(base.trim(), regs, syms)?;
+    with_offset(base, offset, regs, syms)
+}
+
+/// `base` with an offset added or taken off: `+4`, `-$10`, or nothing
+fn with_offset(base: u32, offset: &str, regs: &RegisterFile, syms: &dyn Symbolize) -> Result<u32> {
     if offset.is_empty() {
         return Ok(base);
     }
@@ -232,7 +257,7 @@ pub fn describe_breakpoint_at(bp: &Breakpoint, syms: &dyn Symbolize) -> String {
     format!(
         "{}{}",
         describe_breakpoint(bp),
-        address.map_or_else(String::new, |a| place(syms, a))
+        address.map_or_else(String::new, |a| where_is(syms, a))
     )
 }
 
@@ -249,6 +274,9 @@ pub fn format_registers(regs: &RegisterFile, syms: &dyn Symbolize) -> Value {
     o.insert("pc".into(), json!(hex(regs.pc)));
     if let Some(name) = syms.name_of(regs.pc) {
         o.insert("pc_in".into(), json!(name));
+    }
+    if let Some(line) = syms.line_of(regs.pc) {
+        o.insert("pc_line".into(), json!(line.short()));
     }
     let sr = regs.sr;
     o.insert("sr".into(), json!(format!("${:04X}", sr.sr())));
@@ -297,6 +325,17 @@ pub fn place(syms: &dyn Symbolize, address: u32) -> String {
         .map_or_else(String::new, |name| format!(" <{name}>"))
 }
 
+/// The function and the line of source an address is in: ` <DoMenu+0x1E>
+/// looptest.c:233`, or what of them is known
+pub fn where_is(syms: &dyn Symbolize, address: u32) -> String {
+    format!(
+        "{}{}",
+        place(syms, address),
+        syms.line_of(address)
+            .map_or_else(String::new, |l| format!(" {}", l.short()))
+    )
+}
+
 /// Bytes as a hex dump, 16 to a line, `??` for what can't be read
 pub fn hex_dump(addr: u32, bytes: &[Option<u8>]) -> String {
     let mut out = String::new();
@@ -329,21 +368,34 @@ pub fn disassemble(
     syms: &dyn Symbolize,
 ) -> Vec<String> {
     let mut readable = bytes.iter().map_while(|b| *b);
+    let mut previous = None;
     Disassembler::from(&mut readable, addr)
         .take(count)
         .map(|entry| {
-            let call = if entry.is_linea() {
-                trap_name(entry.opcode()).map(|n| format!("   ; _{n}"))
-            } else {
-                None
-            };
+            // The comment: the line of source, where it changes, and the
+            // system call a trap makes
+            let line = syms.line_of(entry.addr);
+            let mut notes = Vec::new();
+            if let Some(l) = &line {
+                if previous.as_ref() != Some(l) {
+                    notes.push(l.short());
+                }
+                previous = line.clone();
+            }
+            if entry.is_linea() {
+                notes.extend(trap_name(entry.opcode()).map(|n| format!("_{n}")));
+            }
             format!(
                 "${:08X}{}  {:<16} {}{}",
                 entry.addr,
                 place(syms, entry.addr),
                 entry.raw_as_string(),
                 entry.str,
-                call.unwrap_or_default()
+                if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!("   ; {}", notes.join("  "))
+                }
             )
         })
         .collect()
@@ -366,7 +418,7 @@ pub fn stop_report(
         describe_breakpoint_at(bp, syms)
     });
     out.push_str(&format!("the CPU stopped at cycle {cycles}: {why}\n"));
-    out.push_str(&format!("PC={}{}\n", hex(regs.pc), place(syms, regs.pc)));
+    out.push_str(&format!("PC={}{}\n", hex(regs.pc), where_is(syms, regs.pc)));
 
     // An exception pushes SR and a PC, and after them a word with the vector
     // offset (and a format, on the 68020 and later). The PC is that of the
@@ -387,7 +439,7 @@ pub fn stop_report(
             out.push_str(&format!(
                 "{how} {}{} (SR=${sr:04X}); PC is the system's handler\n",
                 hex(pc),
-                place(syms, pc)
+                where_is(syms, pc)
             ));
             let code = read(pc, 30);
             for line in disassemble(pc, &code, 3, syms) {
@@ -720,8 +772,9 @@ mod tests {
         assert!(report.contains("exception Illegal Instruction"), "{report}");
     }
 
-    /// Functions at fixed places: (name, start, size)
-    struct Names(Vec<(&'static str, u32, u32)>);
+    /// Functions at fixed places, (name, start, size), and lines of source
+    /// that start at an address, (address, file, line)
+    struct Names(Vec<(&'static str, u32, u32)>, Vec<(u32, &'static str, u32)>);
 
     impl Symbolize for Names {
         fn name_of(&self, address: u32) -> Option<String> {
@@ -739,14 +792,39 @@ mod tests {
                 .find(|(n, _, _)| *n == name)
                 .map(|(_, a, _)| *a)
         }
+        fn line_of(&self, address: u32) -> Option<crate::symbols::SourceLine> {
+            self.1
+                .iter()
+                .filter(|(a, _, _)| *a <= address)
+                .max_by_key(|(a, _, _)| *a)
+                .filter(|_| self.name_of(address).is_some())
+                .map(|(_, file, line)| crate::symbols::SourceLine {
+                    file: (*file).to_string(),
+                    line: *line,
+                })
+        }
+        fn address_of_line(&self, file: &str, line: u32) -> Option<(u32, u32)> {
+            self.1
+                .iter()
+                .find(|(_, f, l)| f.ends_with(file) && *l >= line)
+                .map(|(a, _, l)| (*a, *l))
+        }
     }
 
     /// DoMenu is where `CODE` is in the stop reports' memory
     fn names() -> Names {
-        Names(vec![
-            ("DoMenu", 0x0040_2A00, 0x20),
-            ("ShowState", 0x0040_2B00, 0x40),
-        ])
+        Names(
+            vec![
+                ("DoMenu", 0x0040_2A00, 0x20),
+                ("ShowState", 0x0040_2B00, 0x40),
+            ],
+            // NOP is 2 bytes, so line 233 is the ILLEGAL at +2
+            vec![
+                (0x0040_2A00, "/w/testapp/looptest.c", 232),
+                (0x0040_2A02, "/w/testapp/looptest.c", 233),
+                (0x0040_2B00, "/w/testapp/looptest.c", 77),
+            ],
+        )
     }
 
     #[test]
@@ -772,7 +850,7 @@ mod tests {
         assert_eq!(bps, [Breakpoint::Execution(0x0040_2B04)]);
         assert_eq!(
             describe_breakpoint_at(&bps[0], &n),
-            "exec $00402B04 <ShowState+0x4>"
+            "exec $00402B04 <ShowState+0x4> looptest.c:77"
         );
         // Not for what isn't an address
         assert_eq!(
@@ -825,5 +903,75 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("PC=$00402B04 <ShowState+0x4>"), "{report}");
+    }
+
+    #[test]
+    fn a_line_of_source_is_an_address() {
+        let n = names();
+        let at = |text: &str| parse_address(text, &regs(), &n);
+        assert_eq!(at("looptest.c:233").unwrap(), 0x0040_2A02);
+        assert_eq!(at("testapp/looptest.c:233").unwrap(), 0x0040_2A02);
+        // A line with no code is the next
+        assert_eq!(at("looptest.c:233").unwrap(), at("looptest.c:233").unwrap());
+        // With an offset, as any address
+        assert_eq!(at("looptest.c:233+4").unwrap(), 0x0040_2A06);
+        assert_eq!(at("looptest.c:233 - 2").unwrap(), 0x0040_2A00);
+        assert_eq!(at("testapp/looptest.c:233+$10").unwrap(), 0x0040_2A12);
+        // Not a file and a line
+        assert_eq!(at("$402A00").unwrap(), 0x0040_2A00);
+        assert!(at("looptest.c:233x").is_err());
+        assert!(at(":233").is_err());
+        let err = at("other.c:5").unwrap_err().to_string();
+        assert!(err.contains("no code at"), "{err}");
+        // Without symbols it says what to do
+        let err = parse_address("looptest.c:233", &regs(), &())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("built with -g"), "{err}");
+        // A breakpoint there, and said with its line
+        let args = json!({"kind": "exec", "address": "looptest.c:233"});
+        let bps = parse_breakpoints(&args, &regs(), &n).unwrap();
+        assert_eq!(bps, [Breakpoint::Execution(0x0040_2A02)]);
+        assert_eq!(
+            describe_breakpoint_at(&bps[0], &n),
+            "exec $00402A02 <DoMenu+0x2> looptest.c:233"
+        );
+    }
+
+    #[test]
+    fn disassembly_marks_where_the_source_line_changes() {
+        let n = names();
+        // NOP at +0 (line 232), ILLEGAL at +2 (233), then the A-line trap
+        let lines = disassemble(0x0040_2A00, &bytes(&CODE), 3, &n);
+        assert!(lines[0].ends_with("NOP   ; looptest.c:232"), "{}", lines[0]);
+        assert!(
+            lines[1].ends_with("ILLEGAL   ; looptest.c:233"),
+            "{}",
+            lines[1]
+        );
+        // Still line 233: no mark, but the call it makes
+        assert!(lines[2].ends_with("; _NewWindow"), "{}", lines[2]);
+        assert!(!lines[2].contains("looptest.c"), "{}", lines[2]);
+        // With no line info, only the call
+        let lines = disassemble(0x0040_2A00, &bytes(&CODE), 3, &());
+        assert!(lines[0].ends_with("NOP"), "{}", lines[0]);
+        assert!(lines[2].ends_with("; _NewWindow"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn a_report_and_the_registers_say_the_line() {
+        let n = names();
+        let mut r = regs();
+        r.pc = 0x0040_2A02;
+        let report = stop_report(Some(&Breakpoint::Execution(0x0040_2A02)), 5, &r, &n, read);
+        assert!(
+            report.contains("PC=$00402A02 <DoMenu+0x2> looptest.c:233"),
+            "{report}"
+        );
+        let v = format_registers(&r, &n);
+        assert_eq!(v["pc_line"], "looptest.c:233");
+        assert!(format_registers(&r, &())["pc_line"].is_null());
+        assert_eq!(where_is(&n, 0x0040_2B00), " <ShowState> looptest.c:77");
+        assert_eq!(where_is(&n, 0x0000_0100), "");
     }
 }

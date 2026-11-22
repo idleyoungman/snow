@@ -101,7 +101,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 |---|---|
 | `deploy` | Installs a built program on a fresh copy of a base disk and runs it: see [The deploy loop](#the-deploy-loop). A program that runs but never waits for input is a result (`idle: false`, why, the windows), not an error. |
 | `launch` | Starts a program on the Mac that is running, without a reboot, from a floppy: see [Starting a program without a reboot](#starting-a-program-without-a-reboot). |
-| `symbols` | The names of a program's functions, for the debugger: see [Symbols](#symbols). |
+| `symbols` | The names of a program's functions and its lines of source, for the debugger: see [Symbols](#symbols). |
 | `registers`, `memory`, `disassemble`, `breakpoint`, `cpu`, `trap_history` | The debugger: the CPU's registers, memory, instructions, breakpoints (including one that stops the guest when a program crashes), stepping, and the system calls a program makes: see [The debugger](#the-debugger). |
 | `save_state`, `load_state` | A checkpoint of the whole Mac, memory and disk, to a new file, and back to it: see [Saving and restoring the Mac](#saving-and-restoring-the-mac). |
 | `boot` | ROM, hard disk images (SCSI ID 0 and up), PRAM, RAM size. Replaces any running Mac. Refuses paths under a `base/` folder: boot a copy (`new-run.sh`). |
@@ -533,10 +533,76 @@ Checked live, with LoopTest:
 - 101 tests in the MCP crate, 10 for the ELF reader and the table, 4 for symbols in the debugger's
   vocabulary, and 11 in the core for the resource maps.
 
-Not done: source files and lines (the ELF has DWARF, and the toolchain's `addr2line` reads it: a
-file and a line for `<DoMenu+0xE0>`), global variables and the data segment (`memory gCount`:
-the data is in the A5 world, which is placed differently), C++ names (they stay mangled), symbols
-for a second program at once, and the System's or the ROM's.
+Not done: global variables and the data segment (`memory gCount`: the data is in the A5 world,
+which is placed differently), C++ names (they stay mangled), symbols for a second program at once,
+and the System's or the ROM's. Source lines are below.
+
+### Source lines
+
+A function is not yet a line. With the program built with `-g`, an address is also `looptest.c:233`:
+
+```
+the exception was taken at $00746C3E <DoMenu+0xE0> looptest.c:233 (SR=$2004)
+  $00746C3E <DoMenu+0xE0>  4AFC             ILLEGAL   ; looptest.c:233
+  $00746C40 <DoMenu+0xE2>  6036             BT.b 00746C78   ; looptest.c:246
+```
+
+- **Where:** stop reports, `registers` (`pc_line`), `trap_history` (the caller:
+  `PC=$00746730 <ShowState+0x12C> looptest.c:94  _SetWTitle`), breakpoint descriptions, and
+  `symbols` `lookup` (with the full path as `file`). `disassemble` puts the line in a comment where it
+  changes from one instruction to the next, and the system call after it.
+- **A line is an address,** in any tool that takes one: `breakpoint exec looptest.c:233`, `memory
+  looptest.c:94`, `disassemble looptest.c:94-4`. It is where the code of that line is, the lowest
+  address of a statement, and a line that has no code is the next that has some, as in a debugger.
+  The file can be the end of its path (`looptest.c`, `testapp/looptest.c`, not `k/looptest.c`).
+
+**It needs `-g`.** Retro68's `.gdb` has line numbers only for what was compiled with it, and CMake's
+default build adds none: LoopTest's had line numbers for the C library (built with `-g`) and none
+for `looptest.c`, which `addr2line` hid by answering `looptest.c:?` from the ELF's file symbol.
+`mcp/testapp/CMakeLists.txt` now has `target_compile_options(LoopTest PRIVATE -g)`; a program
+without it still has names, and `symbols` `status` says (`lines_note`: "no .debug_line: build the
+program with -g").
+
+**The toolchain's own `addr2line` can't be used for these files,** which is why the line table is
+read here (`mcp/src/lines.rs`, with `mcp/src/elf.rs` for the sections that it and the symbols
+share). The linker that makes the `.gdb` file drops `.debug_rnglists`, and `addr2line` prints
+`DWARF error: can't find .debug_rnglists section` and `file.c:?`. The line table itself, `.debug_line`,
+is whole. `objdump --dwarf=decodedline` reads it, and so does this: the line number program of each
+unit, DWARF 2 to 5 (the program's unit in LoopTest is DWARF 3, the C library's DWARF 5), run to its
+rows, big-endian as the 68k is. An address is the last row at or before it, unless that row ends a
+sequence; the way back is the lowest statement row of the line.
+
+What was found in a real file, and handled:
+- **The linker also drops `.debug_line_str`**, where a DWARF 5 unit keeps its file names. Those
+  units (four in LoopTest's file, the C library's) can't be named, so they are left out and counted
+  (`lines_note`: "4 units left out…"), and the program's own, which has its names inline, is read.
+  Leaving a unit out is safe: each sequence ends with an end-of-sequence row, so an address in it
+  has no line, and isn't taken for a neighbour's.
+- **A relative directory is relative to the compilation directory,** the table's first. The test
+  that said so failed on the first version, which joined nothing.
+- **An address below a segment** overflowed an addition that was evaluated before its condition
+  (`then_some` where `then` was wanted): a panic in debug builds, caught by a test.
+- **Optimised code isn't in line order,** as the report above shows (`246` before `234`): a
+  line is where the code was put, not where the source reads.
+
+Checked against the toolchain: the opt-in tests `a_real_retro68_build` in `lines.rs` and `symbols.rs`
+(`SNOW_MCP_GDB`, and `SNOW_MCP_DECODED_LINES` for the first) expect `$D772` to be `looptest.c:233`
+(`__asm__ volatile("illegal")`), `$D264` and `$D296` to be 94 and 100 (the `_SetWTitle` and
+`_InvalRect` calls), line 233 to be at `$D772`, **and every one of the hundreds of rows `objdump`
+decodes for `looptest.c` to be what this reads at that address.**
+
+Checked live, with LoopTest built with `-g`: `symbols lookup looptest.c:233` gave `$00746C3E`
+(`DoMenu+0xE0`) and `looptest.c:94` gave `$0074671E`; `breakpoint exec looptest.c:94` stopped the
+program on the first instruction of that line, and said so; the crash report is the one above;
+`disassemble looptest.c:94-4` showed the comments at lines 92 and 94; and `trap_history` named the
+caller of `_SetWTitle` with its line. 117 tests in the MCP crate (10 for the line program, 3 for lines in
+the symbol table, 3 for lines in the debugger's vocabulary, and the ELF reader's), 2 more that are
+opt-in.
+
+Not done: the text of the source line (the file's path is known: reading it would show
+`233: __asm__ volatile("illegal");`), the file's column and the inlined-function information of the
+DWARF, lines for the C library's units whose names were dropped, and a source line for a program
+without `-g`.
 
 ## Saving and restoring the Mac
 
