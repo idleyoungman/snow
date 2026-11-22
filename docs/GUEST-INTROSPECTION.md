@@ -120,6 +120,30 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 Calls are bounded: every wait takes a cycle limit (at most 5G), and a timeout is an error result,
 not a hang. Input tools return at once; the agent calls `wait_idle` after them.
 
+**Without a client:** `snow-mcp --script FILE` (or `-` for standard input) runs a list of tool calls
+in one process and prints what they return, so a script, a test or a person at a shell can use the
+same tools, with the Mac staying booted between calls. The file is a JSON array whose elements are
+`["tool", {arguments}]` (or `{"tool": ..., "arguments": ...}`):
+
+```json
+[["deploy", {"app": "LoopTest.bin", "rom": "quadra700.bin", "base_disk": "base.img", "runs_dir": "runs"}],
+ ["click_item", {"item": "Increment"}],
+ ["wait_idle", {"application": "LoopTest"}],
+ ["memory", {"address": "gCount", "length": 4}],
+ ["screenshot", {}]]
+```
+
+Each call prints `--- tool {arguments}` and then its text; a screenshot is written to
+`shot1.png`, `shot2.png`, ... in the folder `--images` names (the current one by default), and its
+path printed. A call that returns an error prints `(that failed)` and stops the script, which exits
+with status 1, unless `--keep-going`; a bad option exits with 2. A script that isn't well formed is
+refused before anything runs. A summary (`10 calls ran, 1 failed, 0 skipped`) goes to standard
+error. It is the same `Server` as the protocol's, called directly (`mcp/src/script.rs`, with the
+arguments in `main.rs`), so there is nothing to keep in step. Checked by running the scripts of this
+document's live checks through it: the drawn-text one gave the same lines as through the protocol and
+exited 1 for its last call, which fails on purpose; a script with a `screenshot` through standard
+input wrote the picture to the folder.
+
 Design points:
 - **Protocol:** newline-delimited JSON-RPC, written by hand (`initialize`, `ping`, `tools/list`,
   `tools/call`), as no MCP crate is in the dependency tree and the subset is small. Tool failures
@@ -1221,8 +1245,9 @@ In rough order:
 1. **Use the work between requests to decide idleness,** so that an application asleep inside a
    long `WaitNextEvent` reads as idle, safely: that needs to know the application is still a process
    (the process list), so that a crash inside a request doesn't read as idle.
-2. **More tools for the control surface.** `snow-drive` could
-   become a thin command-line client of the crate's `Driver`.
+2. **More tools for the control surface.** `snow-drive`, the scripted-input driver in
+   `mac-tests/runner`, could be replaced by `snow-mcp --script`, which already runs the tools; what it
+   has that the tools don't is the exact input a recorded run replays.
 3. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): a document, a System 6 disk.
