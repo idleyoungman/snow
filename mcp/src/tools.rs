@@ -993,6 +993,15 @@ impl Server {
     fn key(&mut self, args: &Value) -> Result<ToolResult> {
         let name = str_arg(args, "key")?;
         let scancode = key_code(name)?;
+        // Down or up alone leaves the key held, or lets it go
+        match opt_str(args, "action").unwrap_or("press") {
+            "press" => (),
+            action @ ("down" | "up") => {
+                self.driver()?.key_state(scancode, action == "down")?;
+                return Ok(ToolResult::text(format!("{name} is {action}")));
+            }
+            other => bail!("no action {other:?}: press, down or up"),
+        }
         let held: Vec<u8> = args
             .get("modifiers")
             .and_then(Value::as_array)
@@ -1543,10 +1552,13 @@ fn specs() -> Vec<ToolSpec> {
             name: "key",
             description: "Presses a key, with modifiers held: a character, \"0x24\" for a scancode, or return, \
                 tab, space, delete, escape, left, right, up, down. For a shortcut, key \"q\" with \
-                modifiers [\"command\"]. Follow it with wait_idle.".into(),
+                modifiers [\"command\"]. With `action` down, the key (a modifier such as shift, option, \
+                command or control, or any other) stays held until `action` up, across other calls: a \
+                shift-click is shift down, click_item, shift up. Follow it with wait_idle.".into(),
             schema: object(
                 &json!({
                     "key": {"type": "string"},
+                    "action": {"type": "string", "description": "press (default): press and release; down: hold it; up: let go of a held key"},
                     "modifiers": {"type": "array", "items": {"type": "string"},
                         "description": "command, shift, option, control"},
                 }),

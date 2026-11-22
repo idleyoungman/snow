@@ -5,7 +5,8 @@
  * structure that `state` reads:
  *
  *  - a window whose title is the state: "Count: 3", or "Count: 3 - Name"
- *  - in it, a push button "Increment" and a check box "Double step"
+ *  - in it, a push button "Increment" (shift-click adds 10) and a check box
+ *    "Double step"
  *  - Apple menu (About, desk accessories), File (Reset Counter, Settings...,
  *    Quit), Edit
  *  - Settings...: a modal dialog with an edit field "Name" and a check box
@@ -298,7 +299,11 @@ static void DoContent(WindowPtr w, EventRecord *e)
     if (TrackControl(control, where, NULL) == 0)
         return;
     if (control == gIncrement) {
-        gCount += GetControlValue(gDouble) ? 2 : 1;
+        /* A shift-click adds 10: a held modifier changes what a click does */
+        if (e->modifiers & shiftKey)
+            gCount += 10;
+        else
+            gCount += GetControlValue(gDouble) ? 2 : 1;
         ShowState();
     } else if (control == gDouble) {
         SetControlValue(control, !GetControlValue(control));

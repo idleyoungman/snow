@@ -928,6 +928,12 @@ impl Driver {
         Ok(())
     }
 
+    /// Presses a key, or releases it, and leaves it so: a key held down while
+    /// other input happens, such as a modifier for a click
+    pub fn key_state(&mut self, scancode: u8, down: bool) -> Result<()> {
+        self.key_event(scancode, down)
+    }
+
     /// Types text on a US keyboard
     pub fn type_text(&mut self, text: &str) -> Result<()> {
         for c in text.chars() {

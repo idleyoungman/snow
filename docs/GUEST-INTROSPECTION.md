@@ -113,7 +113,7 @@ claude mcp add snow -e SNOW_MCP_HFSUTILS=$HOME/snow/quadra700/tools/hfsutils/bin
 | `choose_menu` | A menu item by name, `apple` for the Apple menu; with `subitem`, an item of the hierarchical menu it opens: see [Hierarchical menus](#hierarchical-menus). |
 | `click`, `click_item` | A point; or a control or dialog item by title, text or `#number`, optionally in a named window. |
 | `mouse` | The mouse a step at a time: `move`, `down`, `up`, for a drag or for watching what a held button does. |
-| `type_text`, `key` | Text on a US keyboard; a key with modifiers. |
+| `type_text`, `key` | Text on a US keyboard; a key with modifiers, or with `action` `down` or `up`, one held while other input happens (a shift-click). |
 | `screenshot`, `run` | The screen as a PNG; run for some cycles. |
 
 Calls are bounded: every wait takes a cycle limit (at most 5G), and a timeout is an error result,
@@ -774,6 +774,7 @@ that `state` reads:
 - File/Save Report, which writes the state as text to the file "LoopTest Report" at the top of the
   volume and flushes the volume (`FlushVol`): see [Getting results out](#getting-results-out);
 - About: an alert;
+- A shift-click on Increment adds 10, to show a held modifier.
 - Test/Steps opens a hierarchical menu (Add 10, Add 100, Add 1000, the second with an icon so that
   the items differ in height): see
   [Hierarchical menus](#hierarchical-menus).
@@ -1152,7 +1153,10 @@ rest is coverage that can grow as programs need it.
 
 **Input**
 - `type_text` and `key` assume a US keyboard.
-- Holding a key down, and mouse events in a drawing area that isn't a control, haven't been tried.
+- Mouse events in a drawing area that isn't a control haven't been tried. A key held down works:
+  `key` `shift` with `action` `down`, then `click_item` on LoopTest's Increment, then `action` `up`
+  made the count 11 (a shift-click adds 10) where a plain click made it 1, and the next plain click
+  12, so it was let go. What isn't tried is a key held long enough for the Event Manager's auto-repeat.
   Dragging works with `mouse`: down on LoopTest's title bar at (200, 50), a few moves, up, and its
   window went from (40, 60) to (140, 160), as far as the mouse went.
 
