@@ -5,13 +5,25 @@ use super::window::window_record;
 use super::{Guest, Rect, lowmem};
 use crate::bus::Address;
 
+/// An event in the Event Manager's queue: what it is, and when it was posted,
+/// which together tell one from another
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedEvent {
+    /// `evtQWhat`: the event's type, 7 for a disk being inserted
+    pub what: u16,
+    /// `evtQMessage`
+    pub message: u32,
+    /// `evtQWhen`: the tick count at which it was posted
+    pub when: u32,
+}
+
 /// What the guest has to handle, short of new input
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventState {
     /// As for [`super::WindowList::application`]
     pub application: Option<String>,
-    /// Events posted and not yet taken
-    pub queued: usize,
+    /// Events posted and not yet taken, oldest first
+    pub events: Vec<QueuedEvent>,
     /// Visible windows of the current application with a part to redraw,
     /// which the Event Manager reports as update events: each window's
     /// address, and the bounds of its update region
@@ -22,7 +34,7 @@ impl EventState {
     /// Whether there is nothing to handle: an application asking for an event
     /// now gets a null event
     pub fn is_idle(&self) -> bool {
-        self.queued == 0 && self.updates.is_empty()
+        self.events.is_empty() && self.updates.is_empty()
     }
 
     /// Whether there is nothing new to handle, given the state at the same
@@ -32,10 +44,20 @@ impl EventState {
     /// clears the window's update region. So a region that is still the same
     /// at the next request is one the application ignores (it never calls
     /// `BeginUpdate`, or masks update events out), and waiting for it would
-    /// never end. Such a region is not counted. A new or changed region is,
-    /// as is anything in the queue.
+    /// never end. Such a region is not counted. A new or changed region is.
+    ///
+    /// An event in the queue is the same: an application takes the events it
+    /// asks for at each request, so one that is still there, the same, at the
+    /// next is one it doesn't ask for. The Finder's modal "not shut down
+    /// properly" alert is such a case: it leaves the disk-inserted event
+    /// posted at boot in the queue, as the alert's own requests don't take it.
+    /// A new event is counted.
     pub fn is_idle_after(&self, previous: Option<&Self>) -> bool {
-        self.is_idle() || self.queued == 0 && previous.is_some_and(|p| p.updates == self.updates)
+        let Some(previous) = previous else {
+            return self.is_idle();
+        };
+        self.events.iter().all(|e| previous.events.contains(e))
+            && (self.updates.is_empty() || previous.updates == self.updates)
     }
 }
 
@@ -47,6 +69,10 @@ mod event_queue {
     pub const Q_HEAD: Address = 0x02;
     /// qLink of an entry
     pub const Q_LINK: Address = 0x00;
+    /// evtQWhat (word), evtQMessage (long) and evtQWhen (long) of an entry
+    pub const WHAT: Address = 0x06;
+    pub const MESSAGE: Address = 0x08;
+    pub const WHEN: Address = 0x0C;
 }
 
 /// More events than the queue holds: a longer one is taken for a corrupt one
@@ -74,13 +100,17 @@ pub fn read_event_state(read: impl FnMut(Address) -> Option<u8>) -> Option<Event
     let mut guest = Guest::new(read)?;
     let application = guest.application()?;
 
-    let mut queued = 0;
+    let mut events = vec![];
     let mut entry = guest.ptr(lowmem::EVENT_QUEUE.wrapping_add(event_queue::Q_HEAD))?;
     while entry != 0 {
-        if queued == MAX_QUEUED {
+        if events.len() == MAX_QUEUED {
             return None;
         }
-        queued += 1;
+        events.push(QueuedEvent {
+            what: guest.u16(entry.wrapping_add(event_queue::WHAT))?,
+            message: guest.u32(entry.wrapping_add(event_queue::MESSAGE))?,
+            when: guest.u32(entry.wrapping_add(event_queue::WHEN))?,
+        });
         entry = guest.ptr(entry.wrapping_add(event_queue::Q_LINK))?;
     }
 
@@ -102,7 +132,7 @@ pub fn read_event_state(read: impl FnMut(Address) -> Option<u8>) -> Option<Event
 
     Some(EventState {
         application,
-        queued,
+        events,
         updates,
     })
 }
@@ -179,7 +209,7 @@ mod tests {
             state,
             EventState {
                 application: Some("Finder".to_string()),
-                queued: 0,
+                events: vec![],
                 updates: vec![]
             }
         );
@@ -192,9 +222,58 @@ mod tests {
         put_long(&mut mem, 0x014C, 0x4000);
         put_long(&mut mem, 0x4000, 0x4100);
         put_long(&mut mem, 0x4100, 0);
+        // A disk event, and a mouse down
+        put(&mut mem, 0x4004, &[0; 0x20]);
+        put(&mut mem, 0x4104, &[0; 0x20]);
+        put(&mut mem, 0x4006, &[0, 7]);
+        put_long(&mut mem, 0x4008, 8);
+        put_long(&mut mem, 0x400C, 0x38B);
+        put(&mut mem, 0x4106, &[0, 1]);
         let state = state(&mem).unwrap();
-        assert_eq!(state.queued, 2);
+        assert_eq!(
+            state.events,
+            vec![
+                QueuedEvent {
+                    what: 7,
+                    message: 8,
+                    when: 0x38B
+                },
+                QueuedEvent {
+                    what: 1,
+                    message: 0,
+                    when: 0
+                }
+            ]
+        );
         assert!(!state.is_idle());
+    }
+
+    #[test]
+    fn an_event_the_application_never_takes_is_not_waited_for() {
+        let mut mem = memory();
+        put_long(&mut mem, 0x014C, 0x4000);
+        put_long(&mut mem, 0x4000, 0);
+        put(&mut mem, 0x4004, &[0; 0x20]);
+        put(&mut mem, 0x4104, &[0; 0x20]);
+        put(&mut mem, 0x4006, &[0, 7]);
+        put_long(&mut mem, 0x400C, 0x38B);
+        let first = state(&mem).unwrap();
+        // The first time it is something to handle, and so while there is
+        // nothing to compare with
+        assert!(!first.is_idle_after(None));
+        assert!(!first.is_idle_after(Some(&state(&memory()).unwrap())));
+        // Still the same at the next request: not taken, so not waited for
+        assert!(first.is_idle_after(Some(&first)));
+        // But a new event is, even with the old one still there
+        put_long(&mut mem, 0x4000, 0x4100);
+        put_long(&mut mem, 0x4100, 0);
+        put(&mut mem, 0x4106, &[0, 3]);
+        let second = state(&mem).unwrap();
+        assert!(!second.is_idle_after(Some(&first)));
+        // And the same event posted again, later, is a new one
+        let mut later = first.clone();
+        later.events[0].when += 1;
+        assert!(!later.is_idle_after(Some(&first)));
     }
 
     #[test]
@@ -221,9 +300,13 @@ mod tests {
         assert!(!first.is_idle_after(Some(&state(&memory()).unwrap())));
         // Still the same at the next request: ignored
         assert!(first.is_idle_after(Some(&first)));
-        // But not with something queued
+        // But not with a new event queued
         let mut queued = first.clone();
-        queued.queued = 1;
+        queued.events.push(QueuedEvent {
+            what: 1,
+            message: 0,
+            when: 5,
+        });
         assert!(!queued.is_idle_after(Some(&first)));
     }
 

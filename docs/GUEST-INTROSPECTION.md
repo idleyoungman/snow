@@ -981,10 +981,18 @@ The test machine lives outside the repo, in `~/snow/quadra700` (Quadra 700, 32 M
   compares with the state at the same application's previous request. Not covered: an
   application that invalidates the same rectangle before every request, as an animation might,
   looks idle to this.
-- **The boot-time alert is held up by a queued event, not an update.** With the "not shut down
+- **The boot-time alert was held up by a queued event, not an update.** With the "not shut down
   properly" alert up, the debug log of the Finder's requests (`RUST_LOG=snow_core::emulator=debug`)
-  shows `queued: 1` and no update regions at every request, 24000 cycles apart: an event that it
-  never takes. Which event it is hasn't been read.
+  showed `queued: 1` and no update regions at every request, 24000 cycles apart: an event that it
+  never takes. Reading the queue entry (`qHead` at `$14C`, then `evtQWhat` at offset 6, `evtQMessage`
+  at 8, `evtQWhen` at `$C`) showed what it is: `what` 7, a disk-inserted event, message `$00000008`,
+  posted at boot. The alert is modal, and its requests don't take disk events; the Finder's own
+  loop would. So a queued event is treated as an update region is: `EventState` keeps each event
+  (`QueuedEvent`: what, message, when), and one that is still there, the same, at the same
+  application's next request is one it doesn't ask for, and isn't waited for. A new event is, and so
+  is the same event posted again (`when` differs). Checked live: booting a disk that was not shut
+  down cleanly, `wait_idle` returned for the Finder with the alert up (460M cycles from boot, 915
+  requests), where it had timed out; `click_item` OK and `wait_idle` then returned too.
 - **While a menu is pulled down, the Menu Manager changes menus, especially the Apple menu.** An
   occasional read returns `None` then, so drivers retry.
 
@@ -995,8 +1003,6 @@ and from the Retro68 samples. The first three groups decide whether the loop can
 rest is coverage that can grow as programs need it.
 
 **Idle detection**
-- Boot-time alerts never read as idle: the Finder leaves one event in the queue. Which one isn't
-  known.
 - An application that invalidates the same rectangle before every request looks idle, as an
   update region that stays as it was is ignored.
 - A program that polls `Button()` or the keyboard, as `Raytracer` does, never asks for an event,
@@ -1059,17 +1065,14 @@ rest is coverage that can grow as programs need it.
 
 In rough order:
 
-1. **Find why the boot-time alert never reads as idle.** The Finder has one event queued that
-   it never takes (`queued: 1`). Read the event's type and message from the queue entry
-   (`evtQWhat` at offset 6) to see what it is.
-2. **Measure work between requests.** Counting the cycles from a request's return to the next
+1. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **More tools for the control surface.** `snow-drive` could
+2. **More tools for the control surface.** `snow-drive` could
    become a thin command-line client of the crate's `Driver`.
-4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
+3. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then
    the items under [The deploy loop](#the-deploy-loop): a document, a System 6 disk.
-5. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
+4. **More of the UI:** hierarchical and pop-up menus, List Manager lists such as the Standard File
    dialog's file list, and TextEdit fields outside dialogs. Also a capture of text drawn by QuickDraw (`_DrawString`/`_DrawText` and friends), for
    content no Toolbox structure describes.
