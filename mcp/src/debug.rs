@@ -325,6 +325,9 @@ pub fn format_registers(regs: &RegisterFile, syms: &dyn Symbolize) -> Value {
     }
     if let Some(line) = syms.line_of(regs.pc) {
         o.insert("pc_line".into(), json!(line.short()));
+        if let Some(text) = line.text() {
+            o.insert("pc_source".into(), json!(text));
+        }
     }
     let sr = regs.sr;
     o.insert("sr".into(), json!(format!("${:04X}", sr.sr())));
@@ -467,6 +470,9 @@ pub fn stop_report(
     });
     out.push_str(&format!("the CPU stopped at cycle {cycles}: {why}\n"));
     out.push_str(&format!("PC={}{}\n", hex(regs.pc), where_is(syms, regs.pc)));
+    if let Some(text) = syms.line_of(regs.pc).and_then(|l| l.text()) {
+        out.push_str(&format!("  {text}\n"));
+    }
 
     // An exception pushes SR and a PC, and after them a word with the vector
     // offset (and a format, on the 68020 and later). The PC is that of the

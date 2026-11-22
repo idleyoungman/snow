@@ -36,6 +36,16 @@ impl SourceLine {
             self.line
         )
     }
+
+    /// The text of the line, trimmed, read from the file on the host, if it is
+    /// there: the build's path is where the program was built
+    pub fn text(&self) -> Option<String> {
+        let source = std::fs::read(&self.file).ok()?;
+        let line = source
+            .split(|&b| b == b'\n')
+            .nth(usize::try_from(self.line).ok()?.checked_sub(1)?)?;
+        Some(String::from_utf8_lossy(line).trim().to_string())
+    }
 }
 
 /// Names addresses, and addresses names: what the debugger asks of symbols
@@ -485,6 +495,23 @@ mod tests {
                 ("file.c", 0, 0, 4, 0xFFF1),
             ],
         )
+    }
+
+    #[test]
+    fn the_text_of_a_line_is_read_from_its_file() {
+        let path = std::env::temp_dir().join("snow_mcp_source_text_test.c");
+        std::fs::write(&path, "int a;\r\n\tcount++;  \nlast").unwrap();
+        let at = |line| SourceLine {
+            file: path.to_string_lossy().into(),
+            line,
+        };
+        assert_eq!(at(1).text().as_deref(), Some("int a;"));
+        assert_eq!(at(2).text().as_deref(), Some("count++;"));
+        assert_eq!(at(3).text().as_deref(), Some("last"));
+        assert_eq!(at(4).text(), None);
+        assert_eq!(at(0).text(), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(at(1).text(), None);
     }
 
     #[test]

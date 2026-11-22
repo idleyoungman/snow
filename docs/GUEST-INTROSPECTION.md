@@ -557,6 +557,9 @@ the exception was taken at $00746C3E <DoMenu+0xE0> looptest.c:233 (SR=$2004)
   `PC=$00746730 <ShowState+0x12C> looptest.c:94  _SetWTitle`), breakpoint descriptions, and
   `symbols` `lookup` (with the full path as `file`). `disassemble` puts the line in a comment where it
   changes from one instruction to the next, and the system call after it.
+- **The text of the line** is under a stop report's `PC=` line and in `registers` as `pc_source`,
+  trimmed, read from the file on the host at the path the build recorded. If the file isn't there
+  (built elsewhere, moved), it is left out and nothing else changes.
 - **A line is an address,** in any tool that takes one: `breakpoint exec looptest.c:233`, `memory
   looptest.c:94`, `disassemble looptest.c:94-4`. It is where the code of that line is, the lowest
   address of a statement, and a line that has no code is the next that has some, as in a debugger.
