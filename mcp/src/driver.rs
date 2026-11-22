@@ -1032,18 +1032,30 @@ impl Driver {
         })?;
         self.move_mouse_to(bounds)?;
         let start = self.cycles();
+        let mut last = None;
         loop {
             if let Ok(bar) = self.menu_bar(None, 10_000_000) {
-                let highlighted =
-                    bar.submenus.iter().find(|m| m.id == id).is_some_and(|m| {
-                        m.items.iter().any(|i| i.number == number && i.highlighted)
-                    });
-                if highlighted {
+                let submenu = bar.submenus.iter().find(|m| m.id == id);
+                if submenu
+                    .is_some_and(|m| m.items.iter().any(|i| i.number == number && i.highlighted))
+                {
                     return Ok(());
                 }
+                last = submenu.map(|m| {
+                    format!(
+                        "open at {:?}, highlighted item {:?}",
+                        m.open,
+                        m.items.iter().find(|i| i.highlighted).map(|i| i.number)
+                    )
+                });
             }
             if self.cycles() - start > 500_000_000 {
-                return Err(Timeout(format!("{subitem} wasn't highlighted")).into());
+                return Err(Timeout(format!(
+                    "{subitem} wasn't highlighted: the mouse went to {bounds:?}, the submenu had been open at {:?}, and now it is {}",
+                    menu.open,
+                    last.as_deref().unwrap_or("not in the menu list")
+                ))
+                .into());
             }
             self.run(1_000_000)?;
         }

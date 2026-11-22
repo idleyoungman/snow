@@ -851,9 +851,20 @@ as a menu of the bar does.
 Checked live with LoopTest's Test/Steps (Add 10, Add 100, Add 1000, a submenu with ID 140 that
 `InsertMenu(.., -1)` registers, and `SetItemCmd(.., hMenuCmd)` and `SetItemMark(.., 140)` on its
 parent item): `choose_menu` Test/Steps/Add 100 made `gCount` 100, and Add 1000 then 1100. The
-Finder's own menus have none in the list: its Apple menu's submenus (Recent Applications and the
-others) are made when the menu is pulled down, so `submenus` is empty for it until then, and
-`submenu: true` is all `state` says of them. Not done: pop-up menus (a control's menu, which isn't in
+Finder's own menus have none in the list until one is pulled down: its Apple menu's submenus
+(Recent Applications, Control Panels, Automated Tasks) are made when the menu is, so `state` says
+`submenu: true` for them and `submenus` is empty. `choose_menu` doesn't need them there: it reads
+them once they open. Checked live in the Finder: apple/Recent Applications/SimpleText started
+SimpleText, apple/Control Panels/Mouse opened the Mouse control panel's window (the Finder's), and a
+wrong `subitem` is an error that lists the real ones (25 control panels, 8 automated tasks).
+
+The first try at SimpleText failed, and the failure says why now ("the mouse went to …, the submenu
+had been open at …"): the item's place was computed from the "top of the first item" the menu bar
+definition saves for a menu pulled down, which is 0 for this submenu while the submenu was open at
+y 214 to 294, so the mouse went to y 64 and closed it. A top that can't be the first item's (the menu
+from there doesn't reach the bottom of what is shown) is replaced by the top of the menu, which is
+where an unscrolled menu's first item is. A scrolled menu, whose top is above the menu's, keeps its
+own. Not done: pop-up menus (a control's menu, which isn't in
 the list), a submenu of a submenu (not tried), and the items of a submenu whose items differ in
 height (the place of an item isn't known then).
 

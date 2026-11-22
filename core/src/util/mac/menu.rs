@@ -302,11 +302,23 @@ pub fn read_menu_bar(read: impl FnMut(Address) -> Option<u8>) -> Option<MenuBar>
             && height % count == 0
             && menu.items.iter().all(|i| i.icon == 0);
         menu.open = Some(open.bounds);
+        // The top of the first item: above the menu if it is scrolled. A top
+        // that can't be one, because the menu from there doesn't reach the
+        // bottom of what is shown (a hierarchical menu's can be 0), is
+        // replaced by the top of the menu, which is where an unscrolled menu's
+        // first item is.
+        let first_top = if open.top <= open.bounds.top
+            && i32::from(open.top) + i32::from(height) >= i32::from(open.bounds.bottom)
+        {
+            open.top
+        } else {
+            open.bounds.top
+        };
         for item in &mut menu.items {
             item.highlighted = (menu.id, item.number) == under_mouse;
             item.bounds = if uniform {
                 let item_height = height / count;
-                let top = open.top + (item.number - 1) * item_height;
+                let top = first_top + (item.number - 1) * item_height;
                 Some(Rect {
                     top,
                     left: open.bounds.left,
@@ -718,9 +730,23 @@ mod tests {
     #[test]
     fn scrolled_menu() {
         let mut mem = open_memory();
+        // The menu is 100 pixels high and shown through 64, scrolled up by 16
+        put(&mut mem, 0x4004, &100_i16.to_be_bytes());
         put(&mut mem, 0x8000 + 48, &4_i16.to_be_bytes());
         let file = &menu_bar(&mem).unwrap().menus[1];
-        assert_eq!(file.items[0].bounds, Some(rect(4, 40, 20, 150)));
+        assert_eq!(file.items[0].bounds, Some(rect(4, 40, 29, 150)));
+        assert_eq!(file.items[1].bounds, Some(rect(29, 40, 54, 150)));
+    }
+
+    #[test]
+    fn a_top_that_cant_be_the_first_items_is_the_menus_top() {
+        // A hierarchical menu's saved top can be 0, which is not where its
+        // first item is: the menu from there doesn't reach the bottom of what is
+        // shown. The first item is at the top of the menu.
+        let mut mem = open_memory();
+        put(&mut mem, 0x8000 + 48, &0_i16.to_be_bytes());
+        let file = &menu_bar(&mem).unwrap().menus[1];
+        assert_eq!(file.items[0].bounds, Some(rect(20, 40, 36, 150)));
     }
 
     #[test]
