@@ -35,3 +35,12 @@ target_compile_definitions(NetTest PRIVATE
 if(NETTEST_DNS_SERVER)
     target_compile_definitions(NetTest PRIVATE NETTEST_DNS_SERVER="${NETTEST_DNS_SERVER}")
 endif()
+
+# Weather: a sample application, the current weather for a city from Open-Meteo, over MacTCP
+# (netclient.c), read with jsmn (jsmn.h, MIT, https://github.com/zserge/jsmn). The DNS server it
+# asks:
+#
+#   cmake ... -DWEATHER_DNS_SERVER=1.1.1.1
+set(WEATHER_DNS_SERVER "1.1.1.1" CACHE STRING "The DNS server Weather asks")
+add_application(Weather weather.c netclient.c serial_stdio.c)
+target_compile_definitions(Weather PRIVATE WEATHER_DNS_SERVER="${WEATHER_DNS_SERVER}")
