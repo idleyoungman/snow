@@ -501,8 +501,8 @@ impl Server {
         let written = d.write_memory(address, &bytes);
         if written < bytes.len() {
             bail!(
-                "wrote {written} of {} bytes at ${address:08X}: ${:08X} can't be written (ROM, or \
-                 nothing there)",
+                "wrote {written} of {} bytes at ${address:08X}: ${:08X} can't be written (nothing is \
+                 mapped there)",
                 bytes.len(),
                 address.wrapping_add(written as u32)
             );
@@ -1114,8 +1114,9 @@ fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "write_memory",
             description: "Writes bytes into the guest's memory, as the CPU sees it (logical addresses), \
-                and shows what is there after. For patching code (`4E71` is a NOP), and data. ROM \
-                can't be written. `address` is as for memory.".into(),
+                and shows what is there after. For patching code (`4E71` is a NOP), and data. ROM can be \
+                patched too, in the running Mac only (its image file is not changed); what isn't \
+                mapped can't be written. `address` is as for memory.".into(),
             schema: object(
                 &json!({
                     "address": {"type": "string", "description": "As for memory: $hex, a register, a function, file.c:line, with an optional offset"},

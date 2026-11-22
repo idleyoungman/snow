@@ -463,10 +463,11 @@ come back in three tries; recording costs nothing measurable (20M cycles in 0.46
 off). The cause is not known.
 
 `write_memory` patches the guest's memory (hex bytes at an address, as `memory` takes one) and shows
-what is there after; it stops at the first byte that can't be written (ROM) and says so.
+what is there after; it stops at the first byte that can't be written (nothing mapped there) and says so. ROM can be
+patched, in the running Mac only.
 `write_register` sets pc, sr, d0-d7, a0-a7, usp, isp or vbr, and returns the registers; a PC write
-refills the prefetch, so a step or resume goes on from there. Both are unit-tested for their parsing
-only: not yet run against a booted Mac.
+refills the prefetch, so a step or resume goes on from there. Checked live with LoopTest: `write_memory gCount 0000002A` then an Increment click gave 43; `d0`
+set and read back; an odd PC refused.
 
 Not done: a condition on a breakpoint (a register value, a count), an
 instruction trace (the core has `SetInstructionHistory`), breakpoints
@@ -547,8 +548,7 @@ being the link address of the end of the bss (`relocate.c`: `data_displacement =
 `CurrentA5` (`$904`) is read with the CODE segments, so the globals are placed when the code is,
 and a global's name is an address in any tool that takes one: `memory gCount`, `write_memory gShout
 01`, `breakpoint write gCount`. `symbols` status says how many globals there are and where A5 is.
-Checked against a real Retro68 build's file (`Realloc.code.bin.gdb`: the end, `$DD30`, is its
-`_ebss`, and its 17 data symbols are read), not yet live. A single-segment program allocates its bss
+Checked live with LoopTest (26 globals, A5 `$00762D90`, `memory gCount` at `$007628A0`). A single-segment program allocates its bss
 elsewhere and has no globals here. A static local (`savedSecs.1`) is named as the linker has it.
 
 Not done: C++ names (they stay mangled), symbols for a second program at once,
