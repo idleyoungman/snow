@@ -15,3 +15,23 @@ add_application(LoopTest looptest.c serial_stdio.c looptest.r)
 # address, and not only the function: Retro68's `.gdb` file has line numbers
 # only for what was built with -g
 target_compile_options(LoopTest PRIVATE -g)
+
+# NetTest: opens a TCP connection over MacTCP and reports on the modem port (see nettest.c);
+# the host and port it connects to are chosen at build time:
+#
+#   cmake ... -DNETTEST_HOST=192.168.1.5 -DNETTEST_PORT=8765
+set(NETTEST_HOST "10.0.0.1" CACHE STRING "Where NetTest connects to")
+set(NETTEST_PORT "80" CACHE STRING "The port NetTest connects to")
+# With NETTEST_DNS_SERVER, NetTest first looks NETTEST_DNS_NAME up there over UDP, and with an
+# empty NETTEST_HOST connects to what it finds:
+#
+#   cmake ... -DNETTEST_DNS_SERVER=1.1.1.1 -DNETTEST_DNS_NAME=example.com -DNETTEST_HOST=
+set(NETTEST_DNS_SERVER "" CACHE STRING "A DNS server for NetTest to query")
+set(NETTEST_DNS_NAME "example.com" CACHE STRING "The name NetTest looks up")
+add_application(NetTest nettest.c serial_stdio.c)
+target_compile_definitions(NetTest PRIVATE
+    NETTEST_HOST="${NETTEST_HOST}" NETTEST_PORT=${NETTEST_PORT}
+    NETTEST_DNS_NAME="${NETTEST_DNS_NAME}")
+if(NETTEST_DNS_SERVER)
+    target_compile_definitions(NetTest PRIVATE NETTEST_DNS_SERVER="${NETTEST_DNS_SERVER}")
+endif()
