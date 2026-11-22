@@ -773,6 +773,8 @@ that `state` reads:
 - File/Save Report, which writes the state as text to the file "LoopTest Report" at the top of the
   volume and flushes the volume (`FlushVol`): see [Getting results out](#getting-results-out);
 - About: an alert;
+- Test/Serial Report writes the same text to the modem port, and Quit writes the line `EXIT 0` there:
+  see [Output and exit status over the serial port](#output-and-exit-status-over-the-serial-port);
 - a Test menu to make it fail: "Illegal Instruction" (an `illegal` instruction), "Hang" (a loop
   that never asks for an event), "Bus Error" (a read at an unmapped address, `0xF1FFFFFF`) and
   "Address Error" (a call to the odd address `0x1001`; the 68040 allows odd data addresses, so an
