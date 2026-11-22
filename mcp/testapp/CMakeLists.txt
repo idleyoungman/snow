@@ -44,3 +44,12 @@ endif()
 set(WEATHER_DNS_SERVER "1.1.1.1" CACHE STRING "The DNS server Weather asks")
 add_application(Weather weather.c netclient.c serial_stdio.c)
 target_compile_definitions(Weather PRIVATE WEATHER_DNS_SERVER="${WEATHER_DNS_SERVER}")
+
+# RustHello: Hello World in Rust. hello.rs is compiled to hello.c / hello.h by Eurydice (see
+# rusthello/build-rust.sh, which commits its output here) and built in as C.
+add_application(RustHello rusthello/main.c rusthello/gen/hello.c)
+target_include_directories(RustHello PRIVATE rusthello/gen rusthello/eurydice)
+# The glue's endianness macros (le16toh...) come from Retro68's sys/endian.h, not the Apple one
+# that <endian.h> is
+target_compile_options(RustHello PRIVATE -include sys/endian.h)
+target_compile_definitions(RustHello PRIVATE __USE_SYSTEM_ENDIAN_H__)
