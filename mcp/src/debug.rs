@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+use snow_core::cpu_m68k::cpu::HistoryEntry;
 use snow_core::cpu_m68k::disassembler::Disassembler;
 use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::emulator::comm::{Breakpoint, BusBreakpoint};
@@ -452,6 +453,37 @@ pub fn disassemble(
         .collect()
 }
 
+/// The instructions the CPU ran, one to a line, as `disassemble` says them,
+/// from the bytes the CPU fetched, which are what ran if the code has changed
+/// since; a branch says whether it was taken. An exception is a line of its
+/// own, with the cycle.
+pub fn format_history(history: &[HistoryEntry], syms: &dyn Symbolize) -> Vec<String> {
+    history
+        .iter()
+        .map(|entry| match entry {
+            HistoryEntry::Instruction(i) => {
+                let bytes: Vec<Option<u8>> = i.raw.iter().map(|&b| Some(b)).collect();
+                let line = disassemble(i.pc, &bytes, 1, syms)
+                    .pop()
+                    .unwrap_or_else(|| format!("${:08X}  ??", i.pc));
+                match i.branch_taken {
+                    Some(true) => format!("{line}   [taken]"),
+                    Some(false) => format!("{line}   [not taken]"),
+                    None => line,
+                }
+            }
+            HistoryEntry::Exception { vector, cycles } => format!(
+                "-- exception {} (vector ${vector:X}) at cycle {cycles}",
+                vector_name(*vector).unwrap_or("unknown")
+            ),
+            HistoryEntry::Pagefault { address, write } => format!(
+                "-- page fault at ${address:08X} ({})",
+                if *write { "write" } else { "read" }
+            ),
+        })
+        .collect()
+}
+
 // ---- Stopped
 
 /// What to say when the CPU has stopped: why, where, and, for a CPU that took
@@ -518,6 +550,48 @@ pub fn stop_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snow_core::cpu_m68k::cpu::HistoryEntryInstruction;
+
+    #[test]
+    fn history_is_disassembled_from_the_bytes_that_ran() {
+        let mut nop = HistoryEntryInstruction {
+            pc: 0x4000,
+            ..Default::default()
+        };
+        nop.raw.try_extend_from_slice(&[0x4E, 0x71]).unwrap();
+        let mut bra = HistoryEntryInstruction {
+            pc: 0x4002,
+            branch_taken: Some(true),
+            ..Default::default()
+        };
+        bra.raw.try_extend_from_slice(&[0x60, 0xFC]).unwrap();
+        let lines = format_history(
+            &[
+                HistoryEntry::Instruction(nop),
+                HistoryEntry::Instruction(bra),
+                HistoryEntry::Exception {
+                    vector: 0x8,
+                    cycles: 99,
+                },
+            ],
+            &(),
+        );
+        assert!(
+            lines[0].starts_with("$00004000") && lines[0].contains("NOP"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("$00004002") && lines[1].ends_with("[taken]"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("Bus Error") && lines[2].contains("cycle 99"),
+            "{}",
+            lines[2]
+        );
+    }
 
     #[test]
     fn registers_by_name() {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
-use snow_core::cpu_m68k::cpu::SystrapHistoryEntry;
+use snow_core::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
 use snow_core::cpu_m68k::regs::{Register, RegisterFile};
 use snow_core::emulator::Emulator;
 use snow_core::emulator::comm::{
@@ -684,6 +684,20 @@ impl Driver {
     /// if it isn't kept
     pub fn trap_history(&mut self) -> Option<Vec<SystrapHistoryEntry>> {
         self.emu.systrap_history()
+    }
+
+    /// Starts or stops keeping the instructions the CPU runs: starting begins
+    /// a new history. It slows the CPU down while it is kept.
+    pub fn set_instruction_history(&mut self, on: bool) -> Result<()> {
+        self.emu.set_history_events(false);
+        self.cmd.send(EmulatorCommand::SetInstructionHistory(on))?;
+        self.pump()
+    }
+
+    /// The last `last` instructions run since the history was started, oldest
+    /// first, or none if it isn't kept
+    pub fn instruction_history(&mut self, last: usize) -> Option<Vec<HistoryEntry>> {
+        self.emu.instruction_history(last)
     }
 
     // ---- Starting a program without a reboot

@@ -469,8 +469,17 @@ patched, in the running Mac only.
 refills the prefetch, so a step or resume goes on from there. Checked live with LoopTest: `write_memory gCount 0000002A` then an Increment click gave 43; `d0`
 set and read back; an odd PC refused.
 
+`instruction_history` (`start`, `read`, `stop`) keeps the last 10000 instructions the CPU ran, which
+the core already could (`SetInstructionHistory`), and reads the last `count` of them as disassembly
+from the bytes that were fetched, with the function and source line, `[taken]` or `[not taken]` on
+branches, and the exceptions the CPU took. It slows the guest while it is on (each entry keeps the
+registers before and after), so start it just before what you want to see. The driver turns off the
+core's habit of putting the whole history in every status update (`set_history_events`), which only
+a frontend that shows it wants. Checked live: stopped at `ShowState` after an Increment click, the
+trace showed `DoContent` loading `gCount` (`$007628A0`), adding 1, storing it and calling `ShowState`.
+
 Not done: a condition on a breakpoint (a register value, a count), an
-instruction trace (the core has `SetInstructionHistory`), breakpoints
+breakpoints
 that survive `load_state` (a restored Mac has the ones in its state; not checked), other CPUs'
 exception frames than the 68040's (the frame is read as SR, PC, and a word: the 68000's group 0
 frames have more before them), and a system error that shows a bomb.
@@ -998,8 +1007,7 @@ In rough order:
 2. **Measure work between requests.** Counting the cycles from a request's return to the next
    request would tell an idle application from one doing work between requests, without tuning
    a settle time.
-3. **More tools for the control surface.** An instruction trace, and
-   the program's output and exit status over the serial port. `snow-drive` could
+3. **More tools for the control surface.** The program's output and exit status over the serial port. `snow-drive` could
    become a thin command-line client of the crate's `Driver`.
 4. **More programs of our own.** [LoopTest](#looptest-a-program-of-our-own) is deployed and driven.
    Next are ones that need what it doesn't: a document, a list, a TextEdit field, other errors. Then

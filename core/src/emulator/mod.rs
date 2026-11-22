@@ -473,6 +473,10 @@ pub struct Emulator {
     event_sender: crossbeam_channel::Sender<EmulatorEvent>,
     event_recv: EmulatorEventReceiver,
     run: bool,
+    /// Whether a status update carries the whole instruction history, for a
+    /// frontend that shows it. Off for a host that asks for it with
+    /// [`Emulator::instruction_history`] instead.
+    history_events: bool,
     last_update: Instant,
     /// The Apple IIe Card was in front at the last check
     iie_in_front: bool,
@@ -649,6 +653,7 @@ impl Emulator {
             event_sender: statuss,
             event_recv: statusr,
             run: false,
+            history_events: true,
             last_update: Instant::now(),
             iie_in_front: false,
             event_waits: None,
@@ -772,6 +777,7 @@ impl Emulator {
             event_sender: statuss,
             event_recv: statusr,
             run: false,
+            history_events: true,
             last_update: Instant::now(),
             iie_in_front: false,
             event_waits: None,
@@ -915,9 +921,11 @@ impl Emulator {
         }
 
         // Instruction history
-        if let Some(history) = self.config.cpu_read_history() {
-            self.event_sender
-                .send(EmulatorEvent::InstructionHistory(history.to_vec()))?;
+        if self.history_events {
+            if let Some(history) = self.config.cpu_read_history() {
+                self.event_sender
+                    .send(EmulatorEvent::InstructionHistory(history.to_vec()))?;
+            }
         }
 
         // System trap history
@@ -1512,6 +1520,21 @@ impl Emulator {
                     .is_some()
             })
             .count()
+    }
+
+    /// Stops status updates from carrying the instruction history: the host
+    /// reads it with [`Emulator::instruction_history`]
+    pub const fn set_history_events(&mut self, on: bool) {
+        self.history_events = on;
+    }
+
+    /// The last `last` instructions and exceptions the CPU has run since the
+    /// history was switched on (`EmulatorCommand::SetInstructionHistory`),
+    /// oldest first. None if it is off.
+    pub fn instruction_history(&mut self, last: usize) -> Option<Vec<HistoryEntry>> {
+        self.config
+            .cpu_read_history()
+            .map(|h| h[h.len().saturating_sub(last)..].to_vec())
     }
 
     /// The A-line traps the guest has called since the history was switched on

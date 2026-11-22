@@ -39,6 +39,7 @@ const DEFAULT_MEMORY_BYTES: u64 = 64;
 const MAX_MEMORY_BYTES: u64 = 4096;
 const MAX_INSTRUCTIONS: u64 = 64;
 const MAX_TRAPS: u64 = 500;
+const MAX_HISTORY: u64 = 500;
 
 /// The bytes `read_file` returns by default, and at most
 const DEFAULT_READ_BYTES: u64 = 64 * 1024;
@@ -76,6 +77,7 @@ impl Server {
             "breakpoint" => self.breakpoint(args),
             "cpu" => self.cpu(args),
             "trap_history" => self.trap_history(args),
+            "instruction_history" => self.instruction_history(args),
             "save_state" => self.save_state(args),
             "load_state" => self.load_state(args),
             "wait_idle" => self.wait_idle(args),
@@ -689,6 +691,47 @@ impl Server {
         }
     }
 
+    /// The instructions the CPU ran, last first recorded
+    fn instruction_history(&mut self, args: &Value) -> Result<ToolResult> {
+        let action = opt_str(args, "action").unwrap_or("read");
+        self.refresh_symbols_if_stopped();
+        let (d, symbols) = self.debugger()?;
+        match action {
+            "start" => {
+                d.set_instruction_history(true)?;
+                Ok(ToolResult::text(
+                    "recording the instructions the CPU runs (the last 10000), which slows the \
+                     guest down; read them with action read, and stop when done",
+                ))
+            }
+            "stop" => {
+                d.set_instruction_history(false)?;
+                Ok(ToolResult::text("stopped recording"))
+            }
+            "read" => {
+                let count = args
+                    .get("count")
+                    .map(|v| v.as_u64().context("count is a number of instructions"))
+                    .transpose()?
+                    .map_or(30, |n| n.clamp(1, MAX_HISTORY)) as usize;
+                let history = d
+                    .instruction_history(count)
+                    .context("not recording: start it first, with action start")?;
+                let mut out = format!(
+                    "the last {} instructions run, oldest first; now is cycle {}\n",
+                    history.len(),
+                    d.cycles()
+                );
+                for line in debug::format_history(&history, symbols) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                Ok(ToolResult::text(out))
+            }
+            other => bail!("no action {other:?}: start, stop or read"),
+        }
+    }
+
     /// Saves the Mac as it is, memory and disk, to a new file
     fn save_state(&mut self, args: &Value) -> Result<ToolResult> {
         let path = Path::new(str_arg(args, "path")?);
@@ -1193,6 +1236,22 @@ fn specs() -> Vec<ToolSpec> {
                     "budget": {"type": "integer", "description": "For step_over and step_out: cycles to give up after (default 50000000)"},
                 }),
                 &["action"],
+            ),
+        },
+        ToolSpec {
+            name: "instruction_history",
+            description: "The instructions the CPU ran, as disassembly with the function and line of \
+                source, branches marked taken or not, and the exceptions it took: how the program got \
+                where a breakpoint or a crash found it. Start recording first (action `start`, which \
+                begins a new history of up to 10000 instructions; the guest runs slower while it is \
+                on), let it run to the stop, then `read` the last `count` instructions; `stop` ends \
+                it. Stopped at a breakpoint, the instructions before the stop are the end of it.".into(),
+            schema: object(
+                &json!({
+                    "action": {"type": "string", "description": "start, stop or read (default)"},
+                    "count": {"type": "integer", "description": "Instructions to show (default 30, at most 500)"},
+                }),
+                &[],
             ),
         },
         ToolSpec {
