@@ -9,6 +9,7 @@ pub mod elf;
 pub mod guard;
 pub mod keys;
 pub mod lines;
+pub mod pixels;
 pub mod protocol;
 pub mod script;
 pub mod serial;

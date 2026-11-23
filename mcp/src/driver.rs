@@ -1243,6 +1243,12 @@ impl Driver {
 
     // ---- Seeing
 
+    /// A region of the screen, exactly: see [`crate::pixels::describe`]
+    pub fn pixels(&self, region: crate::pixels::Region) -> Result<String> {
+        let frame = self.last_frame.as_ref().context("no frame yet")?;
+        crate::pixels::describe(frame.width.into(), frame.height.into(), &frame.rgba, region)
+    }
+
     /// The screen as a PNG
     pub fn screenshot(&self) -> Result<Vec<u8>> {
         let frame = self.last_frame.as_ref().context("no frame yet")?;

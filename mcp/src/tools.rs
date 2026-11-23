@@ -141,6 +141,7 @@ impl Server {
                 )))
             }
             "key" => self.key(args),
+            "pixels" => self.pixels(args),
             "screenshot" => Ok(ToolResult {
                 content: vec![Content::Png(self.driver()?.screenshot()?)],
                 is_error: false,
@@ -545,6 +546,21 @@ impl Server {
                 .map_or(DEFAULT_MEMORY_BYTES, |n| n.min(MAX_MEMORY_BYTES)) as usize;
         let bytes = d.read_memory(address, length);
         Ok(ToolResult::text(debug::hex_dump(address, &bytes)))
+    }
+
+    /// A region of the screen, exactly
+    fn pixels(&mut self, args: &Value) -> Result<ToolResult> {
+        let rect: Vec<i64> = args
+            .get("rect")
+            .and_then(Value::as_array)
+            .context("rect is [left, top, right, bottom], required")?
+            .iter()
+            .map(|v| v.as_i64().context("rect is four whole numbers"))
+            .collect::<Result<_>>()?;
+        let region: crate::pixels::Region = rect
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("rect is four numbers: [left, top, right, bottom]"))?;
+        Ok(ToolResult::text(self.driver()?.pixels(region)?))
     }
 
     fn write_memory(&mut self, args: &Value) -> Result<ToolResult> {
@@ -1710,6 +1726,19 @@ fn specs() -> Vec<ToolSpec> {
                         "description": "command, shift, option, control"},
                 }),
                 &["key"],
+            ),
+        },
+        ToolSpec {
+            name: "pixels",
+            description: "What a region of the screen shows, exactly, with no image: its colors and how \
+                many pixels have each, and for a region of up to 4096 pixels its rows, one mark per \
+                pixel (# black, . white, letters for the other colors, named in the list). Use it to \
+                assert on a drawing, such as that a frame is one pixel wide or a fill is all black. \
+                Rectangles are screen coordinates, right and bottom not included.".into(),
+            schema: object(
+                &json!({"rect": {"type": "array", "items": {"type": "integer"},
+                    "description": "[left, top, right, bottom] in screen coordinates"}}),
+                &["rect"],
             ),
         },
         ToolSpec {
