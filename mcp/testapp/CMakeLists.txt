@@ -66,3 +66,6 @@ if(RUSTHELLO_NATIVE_OBJ)
     target_compile_definitions(RustHelloNative PRIVATE RUSTHELLO_NATIVE)
     set_source_files_properties(${RUSTHELLO_NATIVE_OBJ} PROPERTIES EXTERNAL_OBJECT true GENERATED true)
 endif()
+
+# QDTest: draws known shapes with QuickDraw, for mcp/tests/quickdraw.rs to check with `pixels`
+add_application(QDTest qdtest.c)
