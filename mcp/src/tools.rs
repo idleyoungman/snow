@@ -11,7 +11,7 @@ use snow_core::cpu_m68k::regs::Register;
 use crate::condition::Condition;
 use crate::debug;
 use crate::deploy::{self, Hfsutils, STARTUP_ITEMS};
-use crate::driver::{BootConfig, Driver, Halted, StepTo, Timeout, check_not_base};
+use crate::driver::{BootConfig, DisplayCard, Driver, Halted, StepTo, Timeout, check_not_base};
 use crate::guard::{Condition as BreakCondition, Guard};
 use crate::keys;
 use crate::protocol::{Content, ToolResult, ToolSpec, Tools};
@@ -154,6 +154,15 @@ impl Server {
         }
     }
 
+    /// The video card ROM arguments, if given: `display_rom`, and `display_card` (default toby)
+    fn display_card(args: &Value) -> Result<Option<(DisplayCard, PathBuf)>> {
+        let Some(rom) = opt_str(args, "display_rom") else {
+            return Ok(None);
+        };
+        let kind = DisplayCard::parse(opt_str(args, "display_card").unwrap_or("toby"))?;
+        Ok(Some((kind, PathBuf::from(rom))))
+    }
+
     fn boot(&mut self, args: &Value) -> Result<ToolResult> {
         let disks: Vec<PathBuf> = args
             .get("disks")
@@ -172,6 +181,7 @@ impl Server {
         }
         let config = BootConfig {
             rom: PathBuf::from(str_arg(args, "rom")?),
+            display_card: Self::display_card(args)?,
             disks,
             pram,
             ram_mb: ram_mb(args),
@@ -224,6 +234,7 @@ impl Server {
         )?;
         let config = BootConfig {
             rom: PathBuf::from(str_arg(args, "rom")?),
+            display_card: Self::display_card(args)?,
             disks: vec![deployed.disk.clone()],
             pram: deployed.pram.clone(),
             ram_mb: ram_mb(args),
@@ -1239,6 +1250,8 @@ fn specs() -> Vec<ToolSpec> {
                     "disks": {"type": "array", "items": {"type": "string"},
                         "description": "Hard disk images, at SCSI IDs 0 and up; the first boots"},
                     "pram": {"type": "string", "description": "Path of the PRAM image to keep, if any"},
+                    "display_rom": {"type": "string", "description": "Path of the video card's ROM, for a Mac that needs one: a Mac II (the Toby card's 342-0008, or an 8-24 card's 341-0868) or an SE/30 (its video ROM)"},
+                    "display_card": {"type": "string", "description": "Which card display_rom is: toby (default), mdc12 or se30"},
                     "ram_mb": {"type": "integer", "description": "RAM size in MB (default 32)"},
                     "ethernet_scsi_id": {"type": "integer", "description": "Attach a DaynaPORT SCSI/Link Ethernet \
                         adapter at this SCSI ID (not one a disk is at; the Dayna drivers are found at 3), linked to \
@@ -1270,6 +1283,8 @@ fn specs() -> Vec<ToolSpec> {
                     "runs_dir": {"type": "string", "description": "Folder for the run folders, made if missing"},
                     "label": {"type": "string", "description": "Part of the run folder's name (default deploy)"},
                     "folder": {"type": "string", "description": "Folder on the disk to install into (default :System Folder:Startup Items)"},
+                    "display_rom": {"type": "string", "description": "Path of the video card's ROM, for a Mac that needs one: a Mac II (the Toby card's 342-0008, or an 8-24 card's 341-0868) or an SE/30 (its video ROM)"},
+                    "display_card": {"type": "string", "description": "Which card display_rom is: toby (default), mdc12 or se30"},
                     "ram_mb": {"type": "integer"},
                     "budget": {"type": "integer", "description": "Cycles to give up after (default 3000000000)"},
                 }),

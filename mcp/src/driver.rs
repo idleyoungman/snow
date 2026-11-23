@@ -19,9 +19,9 @@ use snow_core::emulator::comm::{
 };
 use snow_core::emulator::save::load_state_header;
 use snow_core::keymap::{KeyEvent, Keymap};
-use snow_core::mac::MacModel;
-use snow_core::mac::scsi::ethernet::EthernetLinkType;
 use snow_core::mac::scc::SccCh;
+use snow_core::mac::scsi::ethernet::EthernetLinkType;
+use snow_core::mac::{ExtraROMs, MacModel};
 use snow_core::renderer::DisplayBuffer;
 use snow_core::tickable::Tickable;
 use snow_core::util::mac::{CodeSegments, Menu, MenuBar, Rect, Window, WindowList};
@@ -113,9 +113,33 @@ pub enum StepTo {
     Out,
 }
 
+/// The video card a Mac needs a ROM for: a Mac II's, or an SE/30's video
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayCard {
+    /// The Macintosh II Video Card (ROM 342-0008)
+    Toby,
+    /// The Macintosh Display Card 8-24 (ROM 341-0868)
+    Mdc12,
+    /// The SE/30's video ROM
+    Se30,
+}
+
+impl DisplayCard {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "toby" => Ok(Self::Toby),
+            "mdc12" => Ok(Self::Mdc12),
+            "se30" => Ok(Self::Se30),
+            other => bail!("display_card is toby, mdc12 or se30, not {other}"),
+        }
+    }
+}
+
 /// What to boot
 pub struct BootConfig {
     pub rom: PathBuf,
+    /// The ROM of the video card, for the models that need one (a Mac II, an SE/30)
+    pub display_card: Option<(DisplayCard, PathBuf)>,
     /// Hard disk images, at SCSI IDs 0 and up
     pub disks: Vec<PathBuf>,
     /// Where PRAM is kept; none for a fresh one that isn't saved
@@ -190,9 +214,24 @@ impl Driver {
         let rom =
             std::fs::read(&config.rom).with_context(|| format!("reading {:?}", config.rom))?;
         let model = MacModel::detect_from_rom(&rom).context("not a known Mac ROM")?;
+        let card = match &config.display_card {
+            Some((kind, path)) => Some((
+                *kind,
+                std::fs::read(path).with_context(|| format!("reading {path:?}"))?,
+            )),
+            None => None,
+        };
+        let extra: Vec<ExtraROMs> = card
+            .iter()
+            .map(|(kind, data)| match kind {
+                DisplayCard::Toby => ExtraROMs::Toby(data),
+                DisplayCard::Mdc12 => ExtraROMs::MDC12(data),
+                DisplayCard::Se30 => ExtraROMs::SE30Video(data),
+            })
+            .collect();
         let (mut emu, frames) = Emulator::new_with_extra(
             &rom,
-            &[],
+            &extra,
             model,
             None,
             snow_core::emulator::MouseMode::default(),
