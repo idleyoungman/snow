@@ -12,16 +12,21 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use snow_core::cpu_m68k::cpu::{HistoryEntry, SystrapHistoryEntry};
 use snow_core::cpu_m68k::regs::{Register, RegisterFile};
+use snow_core::devices::{
+    DeviceConfig, DeviceModel, DisplayConfig, EthernetConfig, EthernetLinkType, FunctionConfig,
+    HardDiskConfig, built_in, bus_id,
+};
 use snow_core::emulator::Emulator;
+use snow_core::emulator::MachineConfig;
+use snow_core::emulator::MouseMode;
 use snow_core::emulator::comm::{
     ApplicationWaits, Breakpoint, DrawnText, EmulatorCommand, EmulatorCommandSender, EmulatorEvent,
     EmulatorEventReceiver, EmulatorSpeed, EventWaits, GuestRead,
 };
 use snow_core::emulator::save::load_state_header;
 use snow_core::keymap::{KeyEvent, Keymap};
+use snow_core::mac::MacModel;
 use snow_core::mac::scc::SccCh;
-use snow_core::mac::scsi::ethernet::EthernetLinkType;
-use snow_core::mac::{ExtraROMs, MacModel};
 use snow_core::renderer::DisplayBuffer;
 use snow_core::tickable::Tickable;
 use snow_core::util::mac::{CodeSegments, Menu, MenuBar, Rect, Window, WindowList};
@@ -125,6 +130,15 @@ pub enum DisplayCard {
 }
 
 impl DisplayCard {
+    /// The device model of this card
+    pub const fn device_model(self) -> DeviceModel {
+        match self {
+            Self::Toby => DeviceModel::MacIIVideoCard,
+            Self::Mdc12 => DeviceModel::DisplayCard824,
+            Self::Se30 => DeviceModel::SE30Video,
+        }
+    }
+
     pub fn parse(name: &str) -> Result<Self> {
         match name {
             "toby" => Ok(Self::Toby),
@@ -214,55 +228,103 @@ impl Driver {
         let rom =
             std::fs::read(&config.rom).with_context(|| format!("reading {:?}", config.rom))?;
         let model = MacModel::detect_from_rom(&rom).context("not a known Mac ROM")?;
-        let card = match &config.display_card {
-            Some((kind, path)) => Some((
-                *kind,
-                std::fs::read(path).with_context(|| format!("reading {path:?}"))?,
-            )),
-            None => None,
-        };
-        let extra: Vec<ExtraROMs> = card
-            .iter()
-            .map(|(kind, data)| match kind {
-                DisplayCard::Toby => ExtraROMs::Toby(data),
-                DisplayCard::Mdc12 => ExtraROMs::MDC12(data),
-                DisplayCard::Se30 => ExtraROMs::SE30Video(data),
-            })
-            .collect();
-        let (mut emu, frames) = Emulator::new_with_extra(
-            &rom,
-            &extra,
-            model,
-            None,
-            snow_core::emulator::MouseMode::default(),
-            Some(config.ram_mb * 1024 * 1024),
-            None,
-            false,
-            false,
-            None,
-            None,
-            None,
-        )?;
-        if let Some(pram) = &config.pram {
-            emu.persist_pram(pram);
+        // The machine's devices: the video card, the hard disks, and the Ethernet adapter
+        let mut devices: Vec<DeviceConfig> = Vec::new();
+        if let Some((kind, path)) = &config.display_card {
+            // Where the machine takes its video: the built-in video of a Mac that
+            // has this one on its logic board (an SE/30), or a card in the first
+            // NuBus slot (a Macintosh II). The core reads the ROM file, and says
+            // why if it can't.
+            let device = if model.has_built_in(kind.device_model()) {
+                DeviceConfig {
+                    bus: bus_id::BUILT_IN.into(),
+                    slot: built_in::VIDEO.into(),
+                    model: Some(kind.device_model()),
+                    rom: Some(path.clone()),
+                    function: FunctionConfig::Display(DisplayConfig::default()),
+                }
+            } else {
+                let buses = model.buses();
+                let nubus = buses
+                    .iter()
+                    .find(|b| b.id == bus_id::NUBUS)
+                    .with_context(|| format!("a {model:?} has no NuBus for a video card"))?;
+                DeviceConfig {
+                    bus: nubus.id.clone(),
+                    slot: nubus.slots[0].id.clone(),
+                    model: Some(kind.device_model()),
+                    rom: Some(path.clone()),
+                    function: FunctionConfig::Display(DisplayConfig::default()),
+                }
+            };
+            devices.push(device);
         }
         for (id, disk) in config.disks.iter().enumerate() {
-            emu.create_cmd_sender()
-                .send(EmulatorCommand::ScsiAttachHdd(id, disk.clone()))?;
+            devices.push(DeviceConfig {
+                bus: bus_id::SCSI.into(),
+                slot: id.to_string(),
+                model: Some(DeviceModel::ScsiHardDisk),
+                rom: None,
+                function: FunctionConfig::HardDisk(HardDiskConfig {
+                    media: Some(disk.clone()),
+                }),
+            });
         }
         if let Some(id) = config.ethernet_scsi_id {
             if id < config.disks.len() {
                 bail!("SCSI ID {id} has a disk: the adapter needs an ID of its own");
             }
-            let tx = emu.create_cmd_sender();
-            tx.send(EmulatorCommand::ScsiAttachEthernet(id))?;
-            tx.send(EmulatorCommand::EthernetSetLink(id, EthernetLinkType::NAT))?;
-            if let Some(capture) = &config.ethernet_capture {
-                if capture.exists() {
-                    bail!("{capture:?} exists: a capture is written to a new file");
-                }
-                tx.send(EmulatorCommand::EthernetStartCapture(id, capture.clone()))?;
+            if let Some(capture) = &config.ethernet_capture
+                && capture.exists()
+            {
+                bail!("{capture:?} exists: a capture is written to a new file");
             }
+            devices.push(DeviceConfig {
+                bus: bus_id::SCSI.into(),
+                slot: id.to_string(),
+                model: Some(DeviceModel::DaynaPortScsiLink),
+                rom: None,
+                function: FunctionConfig::Ethernet(EthernetConfig {
+                    mac: None,
+                    link: EthernetLinkType::NAT,
+                }),
+            });
+        }
+        let machine = MachineConfig {
+            model,
+            rom: &rom,
+            extension_rom: None,
+            ram_size: Some(config.ram_mb * 1024 * 1024),
+            mouse_mode: MouseMode::default(),
+            pmmu_enabled: false,
+            fpu_enabled: false,
+        };
+        let (mut emu, displays, refused) = Emulator::new(&machine, devices)?;
+        if !refused.is_empty() {
+            let why = refused
+                .iter()
+                .map(|r| format!("{} #{}: {}", r.config.bus, r.config.slot, r.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("{why}");
+        }
+        // The driver shows and clicks on the machine's first display
+        let frames = displays
+            .into_iter()
+            .next()
+            .context("the machine has no display")?
+            .receiver;
+        if let Some(pram) = &config.pram {
+            emu.persist_pram(pram);
+        }
+        if let (Some(id), Some(capture)) = (config.ethernet_scsi_id, &config.ethernet_capture) {
+            let slot = id.to_string();
+            emu.create_cmd_sender()
+                .send(EmulatorCommand::EthernetStartCapture(
+                    bus_id::SCSI.into(),
+                    slot,
+                    capture.clone(),
+                ))?;
         }
         Self::running(
             emu,
@@ -335,21 +397,26 @@ impl Driver {
             .with_context(|| format!("reading the state {path:?}"))?;
         let folder = path.parent().context("the state has no folder")?;
         let restored = Scratch::new(folder, "restored")?;
-        let (emu, frames) = Emulator::load_state(path, &*restored)
+        let (emu, displays) = Emulator::load_state(path, &*restored)
             .with_context(|| format!("restoring the state {path:?}"))?;
-        // The disk the Mac boots from is the first image in the state: the load
-        // wrote it to a file named for its SCSI ID
+        let frames = displays
+            .into_iter()
+            .next()
+            .context("the machine has no display")?
+            .receiver;
+        // The disk the Mac boots from is the image at the lowest SCSI ID of the
+        // state: the load wrote it to a file named for its place in the state
         let disk = header
-            .scsi_imgs
+            .images
             .iter()
-            .position(|&n| n != 0)
-            .and_then(|id| {
-                let suffix = format!("_{id}.img");
-                std::fs::read_dir(&*restored)
-                    .ok()?
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .find(|p| p.to_string_lossy().ends_with(&suffix))
+            .enumerate()
+            .filter(|(_, image)| image.bus.to_string() == bus_id::SCSI)
+            .filter_map(|(index, image)| {
+                Some((image.slot.to_string().parse::<usize>().ok()?, index))
+            })
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, index)| {
+                restored.join(format!("snow_state_{}_{}.img", std::process::id(), index))
             });
         let mut driver =
             Self::running(emu, frames, header.model.to_string(), disk, Some(restored))?;
@@ -853,9 +920,10 @@ impl Driver {
     /// counts as input, so that an application started from it has to wait
     /// for input after it.
     pub fn insert_floppy(&mut self, image: &Path) -> Result<()> {
-        self.input(EmulatorCommand::InsertFloppy(
-            0,
-            image.to_string_lossy().into_owned(),
+        self.input(EmulatorCommand::LoadMedia(
+            bus_id::SWIM.into(),
+            "1".into(),
+            image.to_owned(),
             true,
         ))?;
         self.run(POLL)
@@ -953,7 +1021,7 @@ impl Driver {
 
     /// Moves the mouse to the global point (x, y)
     pub fn move_mouse(&mut self, x: u16, y: u16) -> Result<()> {
-        self.input(EmulatorCommand::MouseUpdateAbsolute { x, y })?;
+        self.input(EmulatorCommand::MouseUpdateAbsolute { x, y, display: 0 })?;
         self.run(POLL)
     }
 
@@ -1181,7 +1249,11 @@ impl Driver {
             if self.cycles() - start > 500_000_000 {
                 return Err(Timeout(format!("item {number} of {title} not reached")).into());
             }
-            self.input(EmulatorCommand::MouseUpdateAbsolute { x, y: y as u16 })?;
+            self.input(EmulatorCommand::MouseUpdateAbsolute {
+                x,
+                y: y as u16,
+                display: 0,
+            })?;
             self.run(1_000_000)?;
             let Ok(bar) = self.menu_bar(None, 10_000_000) else {
                 continue;
